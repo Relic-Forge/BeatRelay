@@ -13,7 +13,17 @@ public static class BeatLeaderModifierPolicy
         "SF",
         "NB",
         "NO",
-        "NA"
+        "NA",
+        "GN",
+        "DA",
+        "SC",
+        "PM",
+        "SA",
+        "OP",
+        "EZ",
+        "HD",
+        "SMC",
+        "OHP"
     };
 
     public static bool IsZenMode(IReadOnlyList<string>? modifiers)
@@ -81,6 +91,11 @@ public static class BeatLeaderModifierPolicy
             "NOWALLS" or "NOOBSTACLES" => "NO",
             "NOARROWS" or "NONOTES" => "NA",
             "NOFAIL" or "NOFAILON0ENERGY" => "NF",
+            "GHOSTNOTES" => "GN",
+            "DISAPPEARINGARROWS" => "DA",
+            "SMALLNOTES" or "SMALLCUBES" => "SC",
+            "PRO" or "PROMODE" => "PM",
+            "STRICTANGLES" => "SA",
             "ZEN" or "ZENMODE" => "ZM",
             _ => token
         };

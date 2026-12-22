@@ -87,7 +87,14 @@ internal sealed class OverlayCustomizerMenuManager : MonoBehaviour
         try
         {
             menuButton ??= new MenuButton("BeatRelay", "Customize BeatRelay", OpenCustomizer);
-            flowCoordinator = BeatSaberUI.CreateFlowCoordinator<OverlayCustomizerFlowCoordinator>();
+            // Reuse the customizer between opens; creating one per open leaked a flow coordinator and
+            // its three view controllers every time. Unity's == also treats a destroyed one (e.g. after
+            // a menu scene reload) as null, so a fresh one is created then.
+            if (flowCoordinator == null)
+            {
+                flowCoordinator = BeatSaberUI.CreateFlowCoordinator<OverlayCustomizerFlowCoordinator>();
+            }
+
             flowCoordinator.DidClose -= HandleCustomizerClosed;
             flowCoordinator.DidClose += HandleCustomizerClosed;
             flowCoordinator.Initialize(plugin);
@@ -234,7 +241,7 @@ internal sealed class OverlayCustomizerMenuManager : MonoBehaviour
             flowCoordinator.DidClose -= HandleCustomizerClosed;
         }
 
-        flowCoordinator = null;
+        // Keep flowCoordinator so the next open reuses it instead of creating another.
         plugin?.RuntimeCoordinator?.SetCustomizationPreviewVisible(false);
     }
 

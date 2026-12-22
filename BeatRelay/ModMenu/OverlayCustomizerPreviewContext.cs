@@ -13,6 +13,8 @@ internal sealed class OverlayCustomizerPreviewContext
     private readonly Plugin plugin;
 
     public event Action? SelectedMapVisualChanged;
+    public event Action? LayoutChanged;
+    public event Action? PreviewDataRefreshRequested;
 
     public OverlayCustomizerPreviewContext(Plugin plugin)
     {
@@ -23,40 +25,51 @@ internal sealed class OverlayCustomizerPreviewContext
     public SampleBeatmapInfo SelectedMap { get; set; }
 
     public Sprite? SelectedMapCoverSprite { get; private set; }
+    internal int? PersonalBestScore { get; private set; }
+    internal int? SelectedMaxScore { get; private set; }
+    internal int? PreviewMaximum => SelectedMaxScore ?? plugin.RuntimeCoordinator?.PreviewReportedMaxScore(SelectedMap);
 
     public float Accuracy { get; set; } = 95f;
+    public PositionPreviewMotion Placement { get; } = new();
 
     public OverlayViewModel BuildViewModel()
     {
-        return plugin.RuntimeCoordinator?.BuildCustomizationPreviewViewModel(
-            SelectedMap,
-            Accuracy,
-            plugin.Config.AlwaysExpand || plugin.Config.PreviewExpanded) ?? OverlayViewModel.Hidden();
+        var runtime = plugin.RuntimeCoordinator;
+        if (runtime == null)
+        {
+            return OverlayViewModel.Hidden();
+        }
+
+        return runtime.BuildCustomizationPreviewViewModel(SelectedMap, Accuracy, plugin.Config.PreviewExpanded);
     }
 
-    public void UpdatePreview()
+    public void UpdatePreview(bool immediate = false)
     {
-        plugin.RuntimeCoordinator?.UpdateCustomizationPreview(BuildViewModel());
+        plugin.RuntimeCoordinator?.UpdateCustomizationPreview(BuildViewModel(), immediate);
     }
 
     public void RefreshPreview()
     {
-        var expanded = plugin.Config.AlwaysExpand || plugin.Config.PreviewExpanded;
-        var runtimeCoordinator = plugin.RuntimeCoordinator;
-        if (runtimeCoordinator == null)
-        {
-            return;
-        }
+        plugin.RuntimeCoordinator?.RefreshCustomizationPreviewData(SelectedMap, Accuracy);
+        PreviewDataRefreshRequested?.Invoke();
+        UpdatePreview();
+    }
 
-        if (SelectedMap.HasBeatLeaderLookup && !runtimeCoordinator.HasCustomizationPreviewCache(SelectedMap))
-        {
-            runtimeCoordinator.UpdateCustomizationPreview(runtimeCoordinator.BuildCustomizationPreviewLoadingViewModel(SelectedMap, expanded));
-            runtimeCoordinator.RefreshCustomizationPreviewData(SelectedMap, Accuracy, expanded);
-            return;
-        }
+    public void ShowLayout(bool expanded, bool immediate = false)
+    {
+        ApplyLayout(expanded, immediate);
+    }
 
-        runtimeCoordinator.UpdateCustomizationPreview(BuildViewModel());
-        runtimeCoordinator.RefreshCustomizationPreviewData(SelectedMap, Accuracy, expanded);
+    public void ResetLayout()
+    {
+        ShowLayout(plugin.Config.AlwaysExpand);
+    }
+
+    private void ApplyLayout(bool expanded, bool immediate = false)
+    {
+        plugin.Config.PreviewExpanded = expanded;
+        LayoutChanged?.Invoke();
+        UpdatePreview(immediate);
     }
 
     public void SelectMap(BeatmapLevel level, BeatmapKey key)
@@ -70,6 +83,7 @@ internal sealed class OverlayCustomizerPreviewContext
         var levelId = level.levelID ?? string.Empty;
         var resolvedHash = ExtractHash(levelId, level);
         var allowRankedPreview = !string.IsNullOrWhiteSpace(resolvedHash) && resolvedHash.Length >= 32;
+        (PersonalBestScore, SelectedMaxScore) = PreviewPersonalBest.Read(key);
         SelectedMap = new SampleBeatmapInfo(
             string.IsNullOrWhiteSpace(level.songName) ? "Selected Map" : level.songName.Trim(),
             string.IsNullOrWhiteSpace(level.songAuthorName) ? "Unknown Artist" : level.songAuthorName.Trim(),
@@ -80,7 +94,7 @@ internal sealed class OverlayCustomizerPreviewContext
             levelId,
             allowRankedPreview ? resolvedHash : string.Empty,
             ResolveModeName(key),
-            allowRankedPreview);
+            allowRankedPreview, localMaxScore: SelectedMaxScore);
         SelectedMapCoverSprite = null;
         SelectedMapVisualChanged?.Invoke();
         _ = LoadSelectedMapCoverAsync(level);
@@ -114,7 +128,7 @@ internal sealed class OverlayCustomizerPreviewContext
         var explicitHash = ReadString(beatmapLevel, "hash", "_hash", "levelHash", "_levelHash");
         if (!string.IsNullOrWhiteSpace(explicitHash))
         {
-            return explicitHash.Trim().ToLowerInvariant();
+            return explicitHash!.Trim().ToLowerInvariant();
         }
 
         var normalizedLevelId = levelId?.Trim() ?? string.Empty;
@@ -168,7 +182,7 @@ internal sealed class OverlayCustomizerPreviewContext
         }
 
         var serializedName = key.beatmapCharacteristic?.serializedName;
-        return string.IsNullOrWhiteSpace(serializedName) ? "Standard" : serializedName;
+        return string.IsNullOrWhiteSpace(serializedName) ? "Standard" : serializedName!;
     }
 
 }
@@ -201,12 +215,14 @@ public sealed class SampleBeatmapInfo
         double? fixedStarRating = null,
         double? beatLeaderPassRating = null,
         double? beatLeaderAccRating = null,
-        double? beatLeaderTechRating = null)
+        double? beatLeaderTechRating = null,
+        int? localMaxScore = null)
     {
         SongName = string.IsNullOrWhiteSpace(songName) ? "Sample Map" : songName.Trim();
         SongAuthor = string.IsNullOrWhiteSpace(songAuthor) ? "Unknown Artist" : songAuthor.Trim();
         Difficulty = string.IsNullOrWhiteSpace(difficulty) ? "Normal" : difficulty.Trim();
         NoteCount = Math.Max(1, noteCount);
+        LocalMaxScore = localMaxScore is > 0 ? localMaxScore : null;
         DurationSeconds = Math.Max(1f, durationSeconds);
         BeatsPerMinute = Math.Max(1f, beatsPerMinute);
         Key = string.IsNullOrWhiteSpace(key) ? SongName : key;
@@ -224,6 +240,8 @@ public sealed class SampleBeatmapInfo
     public string SongAuthor { get; }
 
     public string Difficulty { get; }
+
+    public int? LocalMaxScore { get; }
 
     public int NoteCount { get; }
 

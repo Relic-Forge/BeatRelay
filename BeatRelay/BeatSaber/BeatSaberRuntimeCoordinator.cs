@@ -28,45 +28,17 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 {
     private const double CollapseBeforeNextNoteSeconds = 1.25d;
     private const double BreakTimelineCheckIntervalSeconds = 0.1d;
-    private const int PreviewPageSize = 10;
+    private const int PreviewPageSize = 20;
+    private const double ScoreSaberRequestInterval = 0.35d;
     private const int MaxCustomizationPreviewPagesPerMap = 30;
     private const int MaxCustomizationPreviewPagesPerRefresh = 2;
-    private static readonly (double Accuracy, double Value)[] BeatLeaderSampleAccCurve =
-    {
-        (1.0d, 7.424d),
-        (0.999d, 6.241d),
-        (0.9975d, 5.158d),
-        (0.995d, 4.010d),
-        (0.9925d, 3.241d),
-        (0.99d, 2.700d),
-        (0.9875d, 2.303d),
-        (0.985d, 2.007d),
-        (0.9825d, 1.786d),
-        (0.98d, 1.618d),
-        (0.9775d, 1.490d),
-        (0.975d, 1.392d),
-        (0.9725d, 1.315d),
-        (0.97d, 1.256d),
-        (0.965d, 1.167d),
-        (0.96d, 1.094d),
-        (0.955d, 1.039d),
-        (0.95d, 1.000d),
-        (0.94d, 0.931d),
-        (0.93d, 0.867d),
-        (0.92d, 0.813d),
-        (0.91d, 0.768d),
-        (0.9d, 0.729d),
-        (0.875d, 0.650d),
-        (0.85d, 0.581d),
-        (0.825d, 0.522d),
-        (0.8d, 0.473d),
-        (0.75d, 0.404d),
-        (0.7d, 0.345d),
-        (0.65d, 0.296d),
-        (0.6d, 0.256d),
-        (0.0d, 0.0d)
-    };
-    private static readonly string ReplayVerificationMarker = "replay_config_always_expand_restores_after_exit";
+    private readonly BeatLeaderApiClient beatLeaderClient;
+    private readonly ScoreSaberApiClient scoreSaberClient;
+    private readonly PpCurveCache curves;
+
+    public Task<BeatLeaderApiResult<List<ScoreSaberRealmListItemDto>>> GetScoreSaberRealmsAsync(CancellationToken token)
+        => scoreSaberClient.GetScoreSaberRealmsAsync(token);
+
     private static readonly Regex BeatLeaderReplayPlayerIdPattern = new(@"^(?<id>\d{16,20})-", RegexOptions.Compiled);
     private static readonly Func<object, object?> MissingMemberReader = _ => null;
     private static readonly ConcurrentDictionary<MemberLookupKey, Func<object, object?>> MemberReaders = new();
@@ -76,13 +48,13 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
     private readonly IBeatLeaderApiClient apiClient;
     private readonly BeatLeaderOverlaySessionManager sessionManager;
     private InGameOverlayRenderer? overlayRenderer;
-    private readonly ReplayAlwaysExpandOverride replayAlwaysExpandOverride;
 
     private CancellationTokenSource? sessionCancellation;
     private DateTimeOffset lastOverlaySnapshotUtc = DateTimeOffset.MinValue;
     private DateTimeOffset lastRuntimePageFetchUtc = DateTimeOffset.MinValue;
     private bool sessionActive;
     private bool pageFetchInFlight;
+    private bool searchPending;
     private bool isPaused;
     private IReadOnlyList<string> activeModifiers = Array.Empty<string>();
     private IReadOnlyList<double> activeNoteTimes = Array.Empty<double>();
@@ -90,23 +62,36 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
     private double? activeSongLengthSeconds;
     private double? activeBeatsPerMinute;
     private bool runtimeBeatmapTimelineLoadAttempted;
+    private LeaderboardSessionCache? activeLeaderboard;
     private int currentActiveBreakWindowIndex = -1;
     private double lastKnownSongTime;
     private DateTimeOffset lastBreakTimelineCheckUtc = DateTimeOffset.MinValue;
     private bool lastTimelineBreakExpanded;
     private bool hudSuppressedByGame;
     private bool activeReplayMode;
-    private bool pendingReplayMode;
+    private bool? replayViewerHidesHud;
     private readonly object customizationPreviewSync = new();
     private readonly Dictionary<string, LeaderboardSessionCache> customizationPreviewCaches = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> customizationPreviewRatingsChecked = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> customizationPreviewReady = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? customizationPreviewCancellation;
-    private OverlayViewModel? pendingCustomizationPreviewViewModel;
+    private string? customizationPreviewFetchKey;
+    private SampleBeatmapInfo? pendingPreviewMap;
+    private string? pendingPreviewKey;
+    private float requestedPreviewAccuracy;
+    private bool pendingPreviewRefresh;
+    private string? failedPreviewKey;
+    private float latestPreviewAccuracy = 95f;
+    private string? latestPreviewKey;
     private int customizationPreviewGeneration;
     private bool customizationPreviewActive;
     private bool customizationPreviewWorldSuppressed;
     private bool levelFailedWithNoFail;
     private bool sessionStartupInFlight;
+    private bool SessionStartingOrActive => sessionStartupInFlight || sessionActive;
+    private bool awaitingFirstScore;
+    private float entranceProgress = 1f;
+    private IReadonlyBeatmapData? pendingScoreData;
     private BeatmapSessionInfo? lastDetectedBeatmap;
     private OverlayViewModel lastRendererViewModel = OverlayViewModel.Hidden();
     private int runtimeReplayContextChecksRemaining;
@@ -122,19 +107,22 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 
     public BeatSaberRuntimeCoordinator(OverlayConfig config, IOverlayLogger logger)
     {
-        GC.KeepAlive(ReplayVerificationMarker);
         this.config = config ?? throw new ArgumentNullException(nameof(config));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        replayAlwaysExpandOverride = new ReplayAlwaysExpandOverride(config);
 
         var httpClient = new HttpClient();
-        var beatLeaderClient = new BeatLeaderApiClient(httpClient, new BeatLeaderRateLimiter(), logger);
-        var scoreSaberClient = new ScoreSaberApiClient(httpClient, new BeatLeaderRateLimiter(), logger);
+        beatLeaderClient = new BeatLeaderApiClient(httpClient, new BeatLeaderRateLimiter(), logger);
+        curves = new PpCurveCache(httpClient);
+        scoreSaberClient = new ScoreSaberApiClient(httpClient, new BeatLeaderRateLimiter(
+            TimeSpan.FromSeconds(ScoreSaberRequestInterval), () => DateTimeOffset.UtcNow, Task.Delay), logger)
+        {
+            RealmIdProvider = () => config.ScoreSaberRealmId
+        };
         apiClient = new LeaderboardApiClientSelector(config, beatLeaderClient, scoreSaberClient);
         sessionManager = new BeatLeaderOverlaySessionManager(
             apiClient,
             new OverlayStateMachine(config),
-            logger);
+            logger, curves, () => config.ScoreSaberRealmId);
         overlayRenderer = InGameOverlayRenderer.Create(config, logger);
         SceneManager.activeSceneChanged += OnActiveSceneChanged;
         SceneManager.sceneLoaded += OnSceneLoaded;
@@ -154,15 +142,12 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         sessionCancellation?.Dispose();
         sessionCancellation = new CancellationTokenSource();
         ClearCustomizationPreviewCache();
-        var wasReplayPending = pendingReplayMode;
         ResetRunState();
-        activeReplayMode = wasReplayPending || IsReplaySession(beatmap);
+        activeReplayMode = IsReplaySession(beatmap);
+        replayViewerHidesHud = activeReplayMode ? ReadViewerHudPreference() : null;
         beatmap.IsReplayMode = activeReplayMode;
         activeModifiers = ParseActiveModifiers(beatmap.ActiveModifiers);
-        SetReplayAlwaysExpandOverride(activeReplayMode);
-        sessionManager.SetRuntimeAlwaysExpand(activeReplayMode);
         overlayRenderer?.Clear();
-        overlayRenderer?.SetReplayModeRenderingEnabled(activeReplayMode);
 
         var suppressionReason = ResolveSuppressionReason(beatmap);
         if (suppressionReason != OverlaySuppressionReason.None)
@@ -171,41 +156,50 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             return;
         }
 
+        sessionStartupInFlight = true;
+        awaitingFirstScore = true;
+        activeSongLengthSeconds = beatmap.SongLengthSeconds;
+        activeBeatsPerMinute = beatmap.BeatsPerMinute;
+        activeNoteTimes = NormalizeNoteTimes(beatmap.NoteTimes ?? Array.Empty<double>(), activeSongLengthSeconds, activeBeatsPerMinute);
+        entranceProgress = activeNoteTimes.Count > 0 && GameplayEntrance.StartsImmediately(activeNoteTimes[0]) ? 1f : 0f;
+        overlayRenderer?.SetEntranceProgress(entranceProgress);
         overlayRenderer?.SetGameplayActive(true);
         overlayRenderer?.SetHudSuppressed(false);
         overlayRenderer?.SetWorldVisible(true);
-        SetRendererViewModel(new OverlayViewModel
-        {
-            Mode = activeReplayMode ? OverlayMode.Expanded : OverlayMode.Calculating,
-            MessageText = "--"
-        });
-        activeSongLengthSeconds = beatmap.SongLengthSeconds;
-        activeBeatsPerMinute = beatmap.BeatsPerMinute;
-
-        if (!activeReplayMode)
-        {
-            activeNoteTimes = NormalizeNoteTimes(beatmap.NoteTimes ?? Array.Empty<double>(), activeSongLengthSeconds, activeBeatsPerMinute);
-
-            activeBreakWindows = BuildBreakWindows(activeNoteTimes);
-        }
-        else
-        {
-            activeNoteTimes = Array.Empty<double>();
-            activeBreakWindows = Array.Empty<BreakWindow>();
-        }
-
+        SetRendererViewModel(GameplayEntrance.CreateView(config, apiClient.SourceName, activeModifiers));
+        activeBreakWindows = BuildBreakWindows(activeNoteTimes);
         currentActiveBreakWindowIndex = -1;
         lastKnownSongTime = 0d;
         lastBreakTimelineCheckUtc = DateTimeOffset.MinValue;
         lastTimelineBreakExpanded = false;
         runtimeBeatmapTimelineLoadAttempted = false;
-        logger.Info(
-            "runtime_note_timing_loaded",
-            $"source=session; activeNoteTimes={activeNoteTimes.Count}; lastNoteTime={(activeNoteTimes.Count > 0 ? activeNoteTimes[activeNoteTimes.Count - 1].ToString("0.000") : "none")}; breakWindows={activeBreakWindows.Count}; bpm={(activeBeatsPerMinute.HasValue ? activeBeatsPerMinute.Value.ToString("0.###") : "unknown")}; songLength={(activeSongLengthSeconds.HasValue ? activeSongLengthSeconds.Value.ToString("0.###") : "unknown")}");
+        if (config.DebugLogging)
+            logger.Info(
+                "runtime_note_timing_loaded",
+                $"source=session; activeNoteTimes={activeNoteTimes.Count}; lastNoteTime={(activeNoteTimes.Count > 0 ? activeNoteTimes[activeNoteTimes.Count - 1].ToString("0.000") : "none")}; breakWindows={activeBreakWindows.Count}; bpm={(activeBeatsPerMinute.HasValue ? activeBeatsPerMinute.Value.ToString("0.###") : "unknown")}; songLength={(activeSongLengthSeconds.HasValue ? activeSongLengthSeconds.Value.ToString("0.###") : "unknown")}");
         RefreshHudSuppression(scoreController: null);
 
-        sessionStartupInFlight = true;
+        if (entranceProgress < 1f) overlayRenderer?.StartCoroutine(PlayEntrance(sessionCancellation.Token));
         _ = StartDetectedSongAsync(beatmap, sessionCancellation.Token);
+    }
+
+    private IEnumerator PlayEntrance(CancellationToken token)
+    {
+        var clock = new GameplayEntrance();
+        while (IsCurrentSession(token) && SessionStartingOrActive && clock.Progress < 1f)
+        {
+            // Do not spend the animation behind the scene transition or wait
+            // for the leaderboard request. LateUpdate supplies the song clock.
+            yield return null;
+            if (!IsCurrentSession(token) || !SessionStartingOrActive || entranceProgress >= 1f) yield break;
+            if (isPaused || !IsLikelyGameplayScene(SceneManager.GetActiveScene().name)) continue;
+            var now = ReadFloat(cachedAudioTimeSyncController, "songTime", "_songTime");
+            var next = clock.Advance(Math.Min(0.05f, Time.unscaledDeltaTime), isPaused, now,
+                activeNoteTimes.Count > 0 ? activeNoteTimes[0] : null);
+            if (next == entranceProgress) continue;
+            entranceProgress = next;
+            overlayRenderer?.SetEntranceProgress(next);
+        }
     }
 
     public void Dispose()
@@ -219,7 +213,6 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         customizationPreviewCancellation?.Cancel();
         customizationPreviewCancellation?.Dispose();
         customizationPreviewCancellation = null;
-        RestoreReplayAlwaysExpandOverride();
         overlayRenderer?.Clear();
         if (overlayRenderer != null)
         {
@@ -234,7 +227,21 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             return;
         }
 
-        if (!sessionActive || scoreController == null)
+        if (scoreController == null) return;
+        if (entranceProgress < 1f && awaitingFirstScore &&
+            ReadInt(scoreController, "multipliedScore", "_multipliedScore") > 0)
+        {
+            entranceProgress = 1f;
+            overlayRenderer?.SetEntranceProgress(1f);
+        }
+        if (sessionStartupInFlight && !runtimeBeatmapTimelineLoadAttempted)
+        {
+            EnsureRuntimeReferences(scoreController);
+            RefreshHudSuppression(scoreController);
+            EnsureRuntimeTimelineLoaded(scoreController);
+        }
+
+        if (!sessionActive)
         {
             return;
         }
@@ -256,7 +263,9 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         if (!activeReplayMode && runtimeReplayContextChecksRemaining > 0)
         {
             runtimeReplayContextChecksRemaining--;
-            if (IsReplayRuntimeContext(scoreController))
+            // BeatLeader sets its replay flag after the level Init, so it is checked here during gameplay.
+            // ScoreSaber replays are already caught at Init by their "Replay" game mode.
+            if (ExternalReplayState.IsBeatLeaderReplay())
             {
                 MarkReplayModeDetected();
             }
@@ -264,6 +273,17 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 
         RefreshHudSuppression(scoreController);
         var runState = BuildRunState(scoreController, now);
+        if (awaitingFirstScore)
+        {
+            if (runState.CurrentScore <= 0 && runState.CurrentModifiedScore <= 0)
+            {
+                lastOverlaySnapshotUtc = now;
+                lastBreakTimelineCheckUtc = now;
+                return;
+            }
+            awaitingFirstScore = false;
+            overlaySnapshotDue = true;
+        }
         var timelineBreakExpanded = IsTimelineBreakExpanded(runState);
         var breakStateChanged = breakTimelineCheckDue && timelineBreakExpanded != lastTimelineBreakExpanded;
         if (breakTimelineCheckDue)
@@ -274,6 +294,14 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 
         if (!breakStateChanged && !overlaySnapshotDue)
         {
+            // Use the existing timeline tick to seek missing opponents independently
+            // of the user's visual refresh interval, without redrawing the overlay.
+            if (searchPending && !pageFetchInFlight && now - lastRuntimePageFetchUtc >= RuntimeFetchInterval)
+            {
+                var search = sessionManager.Update(runState, fetchOnly: true);
+                searchPending = search.PageToFetch.HasValue;
+                if (searchPending) _ = FetchSuggestedPageAsync(search);
+            }
             return;
         }
 
@@ -282,10 +310,6 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             ? System.Diagnostics.Stopwatch.GetTimestamp()
             : 0L;
         var update = sessionManager.Update(runState);
-        if (activeReplayMode)
-        {
-            update.ViewModel.Mode = OverlayMode.Expanded;
-        }
         SetRendererViewModel(update.ViewModel);
         overlayRenderer?.SetHudSuppressed(hudSuppressedByGame);
         overlayRenderer?.SetWorldVisible(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && config.Enabled && !hudSuppressedByGame);
@@ -298,25 +322,20 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
                 $"{FormatViewModel(update.ViewModel)}; modeResolved={update.ViewModel.Mode}; score={runState.CurrentModifiedScore}; progress={runState.SongProgressRatio:0.000}; notes={runState.ScoredNotes}; misses={runState.MissCount}; badCuts={runState.BadCutCount}; songTime={runState.SongTimeSeconds:0.000}; lastNoteTime={GetLastPlannedNoteTime():0.000}; secondsSinceLastNote={runState.SecondsSinceLastNote:0.000}; secondsUntilNextScorableNote={(double.IsPositiveInfinity(runState.SecondsUntilNextScorableNote) ? "Infinity" : runState.SecondsUntilNextScorableNote.ToString("0.000"))}; isInPlannedBreak={runState.IsInPlannedBreak}; isAfterLastNote={runState.IsAfterLastNote}; hasUpcomingScorableNote={runState.HasUpcomingScorableNote}; updateMs={updateMilliseconds:0.###}; totalMs={totalMilliseconds:0.###}");
         }
 
-        if (update.PageToFetch.HasValue)
+        searchPending = update.PageToFetch.HasValue;
+        if (searchPending)
         {
             _ = FetchSuggestedPageAsync(update);
         }
     }
 
-    public void MarkReplayModeDetected()
+    private void MarkReplayModeDetected()
     {
-        pendingReplayMode = true;
+        // Replay affects whose score is compared, never the saved layout or timeline.
         activeReplayMode = true;
-        SetReplayAlwaysExpandOverride(true);
-        sessionManager.SetRuntimeAlwaysExpand(true);
-        activeNoteTimes = Array.Empty<double>();
-        activeBreakWindows = Array.Empty<BreakWindow>();
-        runtimeBeatmapTimelineLoadAttempted = true;
-        currentActiveBreakWindowIndex = -1;
-        lastTimelineBreakExpanded = false;
-        overlayRenderer?.SetReplayModeRenderingEnabled(true);
-        logger.Info("runtime_replay_mode_detected", $"Replay lifecycle hook marked the current session as replay. marker={ReplayVerificationMarker}");
+        replayViewerHidesHud = ReadViewerHudPreference();
+        if (config.DebugLogging)
+            logger.Info("runtime_replay_mode_detected", "Detected replay during gameplay. Using the configured display mode.");
     }
 
     public void MarkLevelFailed()
@@ -339,45 +358,29 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         levelFailedWithNoFail = true;
         lastOverlaySnapshotUtc = DateTimeOffset.MinValue;
         lastRuntimePageFetchUtc = DateTimeOffset.MinValue;
-        logger.Info("runtime_no_fail_penalty_active", "Real level fail detected while No Fail is enabled.");
-    }
-
-    private void SetReplayAlwaysExpandOverride(bool enabled)
-    {
-        if (!enabled)
-        {
-            RestoreReplayAlwaysExpandOverride();
-            return;
-        }
-
-        var wasActive = replayAlwaysExpandOverride.IsActive;
-        replayAlwaysExpandOverride.Enable();
-        logger.Info("runtime_replay_always_expand_override", $"AlwaysExpand temporarily enabled for replay; previous={replayAlwaysExpandOverride.PreviousAlwaysExpand}; alreadyActive={wasActive}; marker={ReplayVerificationMarker}");
-    }
-
-    private void RestoreReplayAlwaysExpandOverride()
-    {
-        if (!replayAlwaysExpandOverride.IsActive)
-        {
-            return;
-        }
-
-        replayAlwaysExpandOverride.Restore();
-        logger.Info("runtime_replay_always_expand_restored", $"AlwaysExpand restored after replay; restored={config.AlwaysExpand}; marker={ReplayVerificationMarker}");
+        if (config.DebugLogging)
+            logger.Info("runtime_no_fail_penalty_active", "Real level fail detected while No Fail is enabled.");
     }
 
     public void SetPaused(bool paused)
     {
         EnsureOverlayInitialized();
         isPaused = paused;
+        lastOverlaySnapshotUtc = DateTimeOffset.MinValue;
         overlayRenderer?.SetPaused(paused);
-        overlayRenderer?.SetWorldVisible(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && config.Enabled && !hudSuppressedByGame && (sessionActive || paused));
+        overlayRenderer?.SetWorldVisible(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && config.Enabled && !hudSuppressedByGame && SessionStartingOrActive);
     }
 
     public void RefreshOverlayConfiguration()
     {
         EnsureOverlayInitialized();
         overlayRenderer?.Configure(config);
+    }
+
+    internal void SetPositionPreview(Pose? pose)
+    {
+        if (overlayRenderer != null && (customizationPreviewActive || !pose.HasValue))
+            overlayRenderer.MenuPreviewPose = pose;
     }
 
     public void SetCustomizationPreviewVisible(bool visible, OverlayViewModel? previewViewModel = null)
@@ -394,13 +397,13 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             ClearCustomizationPreviewCache();
             customizationPreviewWorldSuppressed = false;
             overlayRenderer.SetCustomizationPreviewActive(false);
-            if (!sessionActive && !isPaused)
+            if (!SessionStartingOrActive && !isPaused)
             {
                 SetRendererViewModel(OverlayViewModel.Hidden());
             }
 
-            overlayRenderer.SetWorldVisible(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && config.Enabled && !hudSuppressedByGame && sessionActive && !isPaused);
-            overlayRenderer.SetGameplayActive(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && sessionActive);
+            overlayRenderer.SetWorldVisible(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && config.Enabled && !hudSuppressedByGame && SessionStartingOrActive);
+            overlayRenderer.SetGameplayActive(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && SessionStartingOrActive);
             return;
         }
 
@@ -419,7 +422,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         SetRendererViewModel(previewViewModel ?? BuildCustomizationPreviewViewModel(null, 95f, config.PreviewExpanded));
     }
 
-    public void UpdateCustomizationPreview(OverlayViewModel previewViewModel)
+    public void UpdateCustomizationPreview(OverlayViewModel previewViewModel, bool immediate = false)
     {
         EnsureOverlayInitialized();
         if (overlayRenderer == null)
@@ -437,7 +440,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         overlayRenderer.SetGameplayActive(true);
         overlayRenderer.SetWorldVisible(!customizationPreviewWorldSuppressed);
         overlayRenderer.SetHudSuppressed(false);
-        SetRendererViewModel(previewViewModel);
+        SetRendererViewModel(previewViewModel, immediate);
     }
 
     public void SetCustomizationPreviewWorldVisible(bool visible)
@@ -469,24 +472,29 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
     public OverlayViewModel BuildCustomizationPreviewViewModel(SampleBeatmapInfo? sampleMap, float accuracy, bool expanded)
     {
         sampleMap ??= SampleBeatmapInfo.Fallback;
-        LeaderboardSessionCache? cached = null;
-        if (sampleMap.HasBeatLeaderLookup)
+        latestPreviewAccuracy = accuracy;
+        var cacheKey = BuildCustomizationPreviewCacheKey(sampleMap, config.LeaderboardSource);
+        latestPreviewKey = cacheKey;
+        if (!sampleMap.HasBeatLeaderLookup)
         {
-            lock (customizationPreviewSync)
-            {
-                customizationPreviewCaches.TryGetValue(BuildCustomizationPreviewCacheKey(sampleMap, config.LeaderboardSource), out cached);
-            }
+            return BuildCustomizationPreviewViewModel(sampleMap, accuracy, expanded, null);
         }
 
-        if (cached != null)
+        lock (customizationPreviewSync)
         {
-            lock (customizationPreviewSync)
+            if (customizationPreviewReady.Contains(cacheKey) &&
+                customizationPreviewCaches.TryGetValue(cacheKey, out var cached))
             {
                 return BuildCustomizationPreviewViewModel(sampleMap, accuracy, expanded, cached);
             }
+
+            if (failedPreviewKey == cacheKey)
+            {
+                return BuildCustomizationPreviewViewModel(sampleMap, accuracy, expanded, null);
+            }
         }
 
-        return BuildCustomizationPreviewViewModel(sampleMap, accuracy, expanded, cached);
+        return BuildCustomizationPreviewLoadingViewModel(sampleMap, expanded, accuracy);
     }
 
     public bool HasCustomizationPreviewCache(SampleBeatmapInfo? sampleMap)
@@ -498,8 +506,25 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 
         lock (customizationPreviewSync)
         {
-            return customizationPreviewCaches.TryGetValue(BuildCustomizationPreviewCacheKey(sampleMap, config.LeaderboardSource), out var cache)
-                && cache.HasUsableRows;
+            return customizationPreviewReady.Contains(BuildCustomizationPreviewCacheKey(sampleMap, config.LeaderboardSource));
+        }
+    }
+
+    public bool PreviewLookupFailed(SampleBeatmapInfo map)
+    {
+        lock (customizationPreviewSync)
+        {
+            return failedPreviewKey == BuildCustomizationPreviewCacheKey(map, config.LeaderboardSource);
+        }
+    }
+
+    internal int? PreviewReportedMaxScore(SampleBeatmapInfo map)
+    {
+        if (!map.HasBeatLeaderLookup) return null;
+        lock (customizationPreviewSync)
+        {
+            return customizationPreviewCaches.TryGetValue(BuildCustomizationPreviewCacheKey(map, config.LeaderboardSource), out var cache)
+                ? cache.ReportedMaxScore : null;
         }
     }
 
@@ -515,7 +540,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         lock (customizationPreviewSync)
         {
             if (!customizationPreviewCaches.TryGetValue(BuildCustomizationPreviewCacheKey(sampleMap, config.LeaderboardSource), out var cache)
-                || !cache.HasUsableRows)
+                || cache.FetchedPages.Count == 0 || (cache.Ranked && cache.RankByPp && cache.Curve == null))
             {
                 return false;
             }
@@ -526,8 +551,10 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         }
     }
 
-    public OverlayViewModel BuildCustomizationPreviewLoadingViewModel(SampleBeatmapInfo? sampleMap, bool expanded)
+    public OverlayViewModel BuildCustomizationPreviewLoadingViewModel(SampleBeatmapInfo? sampleMap, bool expanded, float accuracy)
     {
+        latestPreviewAccuracy = accuracy;
+        latestPreviewKey = sampleMap == null ? null : BuildCustomizationPreviewCacheKey(sampleMap, config.LeaderboardSource);
         sampleMap ??= SampleBeatmapInfo.Fallback;
         return new OverlayViewModel
         {
@@ -536,92 +563,108 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             RankText = "--",
             MapContextText = sampleMap.DisplayName,
             MessageText = $"Loading {config.LeaderboardSource} preview...",
-            IsRanked = true,
-            SupportsPp = true,
+            IsPreviewLoading = true,
             SourceName = config.LeaderboardSource,
             Rows = Array.Empty<OverlayRowViewModel>()
         };
     }
 
-    public void RefreshCustomizationPreviewData(SampleBeatmapInfo? sampleMap, float accuracy, bool expanded)
+    public void RefreshCustomizationPreviewData(SampleBeatmapInfo? sampleMap, float accuracy)
     {
-        if (sampleMap == null || !sampleMap.HasBeatLeaderLookup)
-        {
-            return;
-        }
+        var scoreSaber = string.Equals(config.LeaderboardSource, "ScoreSaber", StringComparison.OrdinalIgnoreCase);
+        var realmId = scoreSaber ? config.ScoreSaberRealmId : (int?)null;
+        IBeatLeaderApiClient client = scoreSaber ? scoreSaberClient : beatLeaderClient;
+        var cacheKey = sampleMap is { HasBeatLeaderLookup: true }
+            ? BuildCustomizationPreviewCacheKey(sampleMap, realmId)
+            : null;
 
-        var cacheKey = BuildCustomizationPreviewCacheKey(sampleMap, config.LeaderboardSource);
-        var hasAllNeededData = false;
+        latestPreviewKey = cacheKey;
+        CancellationTokenSource? previous;
+        CancellationTokenSource? request;
+        int generation;
         lock (customizationPreviewSync)
         {
-            if (customizationPreviewCaches.TryGetValue(cacheKey, out var cached)
-                && cached.HasUsableRows
-                && customizationPreviewRatingsChecked.Contains(cacheKey)
-                && !ResolveCustomizationPreviewMissingPage(sampleMap, accuracy, cached).HasValue)
-            {
-                hasAllNeededData = true;
-            }
+            requestedPreviewAccuracy = accuracy;
+            if (string.Equals(cacheKey, customizationPreviewFetchKey, StringComparison.OrdinalIgnoreCase)) return;
+
+            previous = customizationPreviewCancellation;
+            pendingPreviewMap = null;
+            pendingPreviewRefresh = false;
+            failedPreviewKey = null;
+            generation = ++customizationPreviewGeneration;
+            var needsFetch = cacheKey != null &&
+                (!customizationPreviewCaches.TryGetValue(cacheKey, out var cached) ||
+                    !customizationPreviewReady.Contains(cacheKey) ||
+                    NeedsCustomizationPreviewRatings(cacheKey, cached) ||
+                    (cached.Ranked && cached.SupportsPp && cached.Curve == null) ||
+                    (cached.FetchedPages.Count < MaxCustomizationPreviewPagesPerMap &&
+                        ResolveCustomizationPreviewMissingPage(sampleMap!, accuracy, cached).HasValue));
+            request = needsFetch ? new CancellationTokenSource() : null;
+            customizationPreviewCancellation = request;
+            customizationPreviewFetchKey = needsFetch ? cacheKey : null;
         }
 
-        if (hasAllNeededData)
-        {
-            return;
-        }
-
-        customizationPreviewCancellation?.Cancel();
-        customizationPreviewCancellation?.Dispose();
-        customizationPreviewCancellation = new CancellationTokenSource();
-        var token = customizationPreviewCancellation.Token;
-        var generation = ++customizationPreviewGeneration;
-
+        previous?.Cancel();
+        previous?.Dispose();
+        if (sampleMap == null || cacheKey == null || request == null) return;
+        var token = request.Token;
         _ = Task.Run(async () =>
         {
             try
             {
-                var cache = await BuildCustomizationPreviewCacheAsync(sampleMap, accuracy, cacheKey, token).ConfigureAwait(false);
-                if (cache == null || token.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                OverlayViewModel viewModel;
-                lock (customizationPreviewSync)
-                {
-                    viewModel = BuildCustomizationPreviewViewModel(sampleMap, accuracy, expanded, cache);
-                }
-
-                lock (customizationPreviewSync)
-                {
-                    if (generation != customizationPreviewGeneration)
-                    {
-                        return;
-                    }
-
-                    customizationPreviewCaches[cacheKey] = cache;
-                    pendingCustomizationPreviewViewModel = viewModel;
-                }
+                await BuildCustomizationPreviewCacheAsync(sampleMap, cacheKey, client, realmId, generation, token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
+                return;
             }
             catch (Exception ex)
             {
                 logger.Warn("customization_preview_fetch_failed", ex.Message);
+            }
+
+            lock (customizationPreviewSync)
+            {
+                if (token.IsCancellationRequested || generation != customizationPreviewGeneration) return;
+
+                customizationPreviewFetchKey = null;
+                if (customizationPreviewCaches.TryGetValue(cacheKey, out var cache) && cache.FetchedPages.Count > 0 &&
+                    !(cache.Ranked && cache.RankByPp && cache.Curve == null))
+                {
+                    customizationPreviewReady.Add(cacheKey);
+                }
+                else
+                {
+                    customizationPreviewReady.Remove(cacheKey);
+                    failedPreviewKey = cacheKey;
+                }
+
+                pendingPreviewMap = sampleMap;
+                pendingPreviewKey = cacheKey;
+                pendingPreviewRefresh = requestedPreviewAccuracy != accuracy;
             }
         }, CancellationToken.None);
     }
 
     public void ClearCustomizationPreviewCache()
     {
-        customizationPreviewCancellation?.Cancel();
-        customizationPreviewCancellation?.Dispose();
-        customizationPreviewCancellation = null;
+        CancellationTokenSource? previous;
         lock (customizationPreviewSync)
         {
+            previous = customizationPreviewCancellation;
+            customizationPreviewCancellation = null;
+            customizationPreviewFetchKey = null;
+            customizationPreviewGeneration++;
             customizationPreviewCaches.Clear();
             customizationPreviewRatingsChecked.Clear();
-            pendingCustomizationPreviewViewModel = null;
+            customizationPreviewReady.Clear();
+            pendingPreviewRefresh = false;
+            failedPreviewKey = null;
+            pendingPreviewMap = null;
         }
+
+        previous?.Cancel();
+        previous?.Dispose();
     }
 
     public void ApplyPendingCustomizationPreview()
@@ -630,26 +673,39 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         {
             lock (customizationPreviewSync)
             {
-                pendingCustomizationPreviewViewModel = null;
+                pendingPreviewMap = null;
+                pendingPreviewRefresh = false;
             }
 
             return;
         }
 
-        OverlayViewModel? viewModel = null;
+        SampleBeatmapInfo? map;
+        bool refresh;
+        float requestedAccuracy;
         lock (customizationPreviewSync)
         {
-            if (pendingCustomizationPreviewViewModel != null)
+            map = pendingPreviewMap;
+            refresh = pendingPreviewRefresh;
+            requestedAccuracy = requestedPreviewAccuracy;
+            pendingPreviewMap = null;
+            pendingPreviewRefresh = false;
+            if (map == null || pendingPreviewKey != latestPreviewKey ||
+                pendingPreviewKey != BuildCustomizationPreviewCacheKey(map, config.LeaderboardSource))
             {
-                viewModel = pendingCustomizationPreviewViewModel;
-                pendingCustomizationPreviewViewModel = null;
+                return;
             }
         }
 
-        if (viewModel != null)
+        if (HasCustomizationPreviewCache(map) || PreviewLookupFailed(map))
         {
-            UpdateCustomizationPreview(viewModel);
-            CustomizationPreviewDataApplied?.Invoke();
+            UpdateCustomizationPreview(BuildCustomizationPreviewViewModel(map, latestPreviewAccuracy, config.PreviewExpanded));
+        }
+
+        CustomizationPreviewDataApplied?.Invoke();
+        if (refresh && HasCustomizationPreviewCache(map))
+        {
+            RefreshCustomizationPreviewData(map, requestedAccuracy);
         }
     }
 
@@ -660,18 +716,17 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         LeaderboardSessionCache? sourceCache)
     {
         var clampedAccuracy = Math.Max(0f, Math.Min(100f, accuracy)) / 100d;
-        var maxScore = sourceCache?.EffectiveMaxScore ?? sourceCache?.MaxScore ?? EstimateMaxScore(sampleMap.NoteCount);
+        var maxScore = sourceCache?.EffectiveMaxScore ?? sourceCache?.MaxScore ?? sampleMap.LocalMaxScore ?? EstimateMaxScore(sampleMap.NoteCount);
         var currentScore = (int)Math.Round(maxScore * clampedAccuracy, MidpointRounding.AwayFromZero);
         var allowSyntheticRankedPreview = !sampleMap.HasBeatLeaderLookup && sampleMap.AllowRankedPreview;
-        var cache = sourceCache?.HasUsableRows == true
+        var cache = sourceCache != null && sourceCache.FetchedPages.Count > 0
             ? sourceCache
             : BuildSampleLeaderboardCache(sampleMap, maxScore, clampedAccuracy, allowSyntheticRankedPreview, config.LeaderboardSource);
-        var pp = cache.Ranked && clampedAccuracy > 0d
-            ? EstimatePreviewPp(sampleMap, clampedAccuracy, cache, currentScore)
-            : 0d;
+        var pp = EstimatePreviewPp(sampleMap, clampedAccuracy, cache);
         var score = currentScore;
-        var baseRank = ResolvePreviewRank(cache, pp, score, clampedAccuracy);
+        var baseRank = ResolvePreviewRank(cache, pp.GetValueOrDefault(), score, clampedAccuracy);
         var displayName = OverlayStateMachine.PlayerLabel;
+        var localModifiers = sampleMap.HasBeatLeaderLookup ? string.Empty : BuildCustomizationPreviewSampleModifiers(cache);
 
         return new OverlayViewModel
         {
@@ -679,285 +734,257 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             DisplayName = displayName,
             RankText = "#" + baseRank.ToString(),
             MapContextText = sampleMap.DisplayName,
-            ModifiersText = config.GetShowModifiers(expanded) ? BuildCustomizationPreviewSampleModifiers(cache) : string.Empty,
+            ModifiersText = localModifiers,
             IsRanked = cache.Ranked,
             SupportsPp = cache.SupportsPp,
-            SourceName = config.LeaderboardSource,
+            SourceName = cache.SourceName,
             ProjectedScore = score,
-            Rows = BuildCustomizationPreviewRows(sampleMap, cache, baseRank, displayName, pp, clampedAccuracy, score)
+            Rows = BuildCustomizationPreviewRows(sampleMap, cache, baseRank, pp, clampedAccuracy, score, localModifiers)
         };
     }
 
-    private async Task<LeaderboardSessionCache?> BuildCustomizationPreviewCacheAsync(
+    private async Task BuildCustomizationPreviewCacheAsync(
         SampleBeatmapInfo sampleMap,
-        float accuracy,
         string cacheKey,
+        IBeatLeaderApiClient client,
+        int? realmId,
+        int generation,
         CancellationToken cancellationToken)
     {
         LeaderboardSessionCache cache;
+        bool needsInitialPage;
         lock (customizationPreviewSync)
         {
+            if (generation != customizationPreviewGeneration) return;
             if (!customizationPreviewCaches.TryGetValue(cacheKey, out cache!))
             {
+                if (customizationPreviewCaches.Count >= 8)
+                {
+                    var evicted = customizationPreviewCaches.Keys.First();
+                    customizationPreviewCaches.Remove(evicted);
+                    customizationPreviewRatingsChecked.Remove(evicted);
+                    customizationPreviewReady.Remove(evicted);
+                }
                 cache = new LeaderboardSessionCache(sampleMap.Hash, sampleMap.Difficulty, sampleMap.Mode);
                 customizationPreviewCaches[cacheKey] = cache;
             }
+
+            needsInitialPage = cache.FetchedPages.Count == 0;
         }
 
-        var needsInitialPage = false;
-        lock (customizationPreviewSync)
-        {
-            needsInitialPage = !cache.HasUsableRows;
-        }
-
+        // The Default realm uses one shared curve, independent of the map.
+        var defaultCurve = needsInitialPage && realmId == 1
+            ? curves.GetAsync(string.Empty, realmId, string.Empty, cancellationToken)
+            : null;
         if (needsInitialPage)
         {
-            if (!await FetchCustomizationPreviewPageAsync(cache, 1, cancellationToken).ConfigureAwait(false))
+            if (!await FetchCustomizationPreviewPageAsync(cache, client, realmId, 1, cancellationToken).ConfigureAwait(false))
             {
-                return null;
+                return;
             }
-        }
 
-        if (!customizationPreviewRatingsChecked.Contains(cacheKey))
-        {
-            await ApplyCustomizationPreviewRatingsAsync(sampleMap, cache, cancellationToken).ConfigureAwait(false);
             lock (customizationPreviewSync)
             {
-                customizationPreviewRatingsChecked.Add(cacheKey);
+                if (generation != customizationPreviewGeneration) return;
+                pendingPreviewMap = sampleMap;
+                pendingPreviewKey = cacheKey;
             }
         }
 
-        for (var i = 0; i < MaxCustomizationPreviewPagesPerRefresh; i++)
+        Task? ratings = null;
+        Task<PpCurve?>? curve = null;
+        lock (customizationPreviewSync)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (NeedsCustomizationPreviewRatings(cacheKey, cache))
+            {
+                ratings = LoadCustomizationPreviewRatingsAsync(sampleMap, cache, cacheKey, cancellationToken);
+            }
+
+            if (cache.Ranked && cache.SupportsPp && cache.Curve == null)
+            {
+                curve = defaultCurve ?? curves.GetAsync(cache.LeaderboardId, realmId, string.Empty, cancellationToken);
+            }
+        }
+
+        if (ratings != null) await ratings.ConfigureAwait(false);
+        if (curve != null && cache.RankByPp)
+        {
+            await ApplyCustomizationPreviewCurveAsync(cache, curve, cancellationToken).ConfigureAwait(false);
+            curve = null;
+        }
+
+        var searchBudget = realmId.HasValue ? 12 : MaxCustomizationPreviewPagesPerRefresh;
+        for (var i = 0; i < searchBudget; i++)
         {
             int? pageToFetch;
             lock (customizationPreviewSync)
             {
-                if (cache.FetchedPages.Count >= MaxCustomizationPreviewPagesPerMap)
-                {
-                    break;
-                }
-
-                pageToFetch = ResolveCustomizationPreviewMissingPage(sampleMap, accuracy, cache);
+                if (generation != customizationPreviewGeneration || cache.FetchedPages.Count >= MaxCustomizationPreviewPagesPerMap) break;
+                pageToFetch = ResolveCustomizationPreviewMissingPage(sampleMap, requestedPreviewAccuracy, cache);
             }
 
-            if (!pageToFetch.HasValue || pageToFetch.Value <= 0)
-            {
-                break;
-            }
-
-            if (!await FetchCustomizationPreviewPageAsync(cache, pageToFetch.Value, cancellationToken).ConfigureAwait(false))
+            if (!pageToFetch.HasValue ||
+                !await FetchCustomizationPreviewPageAsync(cache, client, realmId, pageToFetch.Value, cancellationToken).ConfigureAwait(false))
             {
                 break;
             }
         }
 
-        return cache;
+        if (curve != null)
+        {
+            await ApplyCustomizationPreviewCurveAsync(cache, curve, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ApplyCustomizationPreviewCurveAsync(
+        LeaderboardSessionCache cache, Task<PpCurve?> curve, CancellationToken cancellationToken)
+    {
+        var availableCurve = await curve.ConfigureAwait(false);
+        lock (customizationPreviewSync)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            cache.Curve = availableCurve;
+        }
+    }
+
+    private bool NeedsCustomizationPreviewRatings(string cacheKey, LeaderboardSessionCache cache)
+    {
+        return cache.SourceName == "BeatLeader" &&
+            (!cache.MaxScore.HasValue || (cache.Ranked && !cache.StarRating.HasValue)) &&
+            !customizationPreviewRatingsChecked.Contains(cacheKey);
     }
 
     private int? ResolveCustomizationPreviewMissingPage(SampleBeatmapInfo sampleMap, float accuracy, LeaderboardSessionCache cache)
     {
-        if (!cache.HasUsableRows)
-        {
-            return 1;
-        }
+        if (!cache.HasUsableRows) return null;
+
+        var rankByPp = cache.Ranked && cache.RankByPp;
+        if (rankByPp && cache.Curve == null) return null;
 
         var clampedAccuracy = Math.Max(0f, Math.Min(100f, accuracy)) / 100d;
-        if (clampedAccuracy <= 0d && cache.TotalScores > 0)
+        var maxScore = cache.EffectiveMaxScore ?? cache.MaxScore ?? sampleMap.LocalMaxScore ?? EstimateMaxScore(sampleMap.NoteCount);
+        var target = rankByPp
+            ? EstimatePreviewPp(sampleMap, clampedAccuracy, cache).GetValueOrDefault()
+            : Math.Round(maxScore * clampedAccuracy, MidpointRounding.AwayFromZero);
+
+        var (lowerRank, upperRank) = clampedAccuracy <= 0d && cache.TotalScores > 0
+            ? (cache.TotalScores + 1, cache.TotalScores + 1)
+            : FindPreviewRankBounds(cache, target, rankByPp);
+        if (lowerRank == upperRank)
         {
-            var bottomPage = cache.GetPageForRank(cache.TotalScores);
-            return cache.FetchedPages.Contains(bottomPage) ? null : bottomPage;
+            var window = BuildPreviewRankSelection(lowerRank, OverlayConfig.MaxVisiblePlayerCount);
+            if (window.Count <= 1) return null;
+
+            // The projected local row shifts later display ranks by one.
+            return cache.FindFirstMissingPageInRange(window[0], window[window.Count - 1] - 1, reverse: false);
         }
 
-        var maxScore = cache.EffectiveMaxScore ?? cache.MaxScore ?? EstimateMaxScore(sampleMap.NoteCount);
-        var currentScore = (int)Math.Round(maxScore * clampedAccuracy, MidpointRounding.AwayFromZero);
-        if (currentScore <= 0)
+        var firstPage = cache.GetPageForRank(lowerRank);
+        var lastPage = Math.Min(GetMaxPreviewPage(cache), cache.GetPageForRank(upperRank));
+        if (cache.SourceName == "ScoreSaber" && lastPage > firstPage)
         {
-            return null;
+            var middle = firstPage + (lastPage - firstPage) / 2;
+            if (!cache.FetchedPages.Contains(middle)) return middle;
         }
-
-        var targetPp = cache.Ranked ? EstimatePreviewPp(sampleMap, clampedAccuracy, cache, currentScore) : 0d;
-        var cachedRank = ResolveCachedPreviewRank(cache, targetPp, currentScore);
-        if (cachedRank.HasValue)
-        {
-            var cachedRankWindow = BuildPreviewRankSelection(cachedRank.Value, Math.Max(1, config.VisiblePlayerCount));
-            return cache.FindFirstMissingPageInRange(cachedRankWindow.Min(), cachedRankWindow.Max(), reverse: false);
-        }
-
-        var estimatedPage = cache.Ranked ? EstimatePreviewPageForPp(cache, targetPp) : null;
+        var estimatedPage = EstimatePreviewPage(cache, target, rankByPp);
         if (estimatedPage.HasValue)
         {
-            return FindNearestUnfetchedPreviewPage(cache, estimatedPage.Value);
+            var page = Math.Max(firstPage, Math.Min(lastPage, estimatedPage.Value));
+            if (!cache.FetchedPages.Contains(page)) return page;
         }
 
-        var projection = new ProjectionEngine().Project(new BeatmapRunState
-        {
-            Accuracy = clampedAccuracy,
-            CurrentModifiedScore = currentScore,
-            KnownMaxModifiedScore = maxScore,
-            ScoredNotes = sampleMap.NoteCount,
-            SongProgressRatio = 1d,
-            HasRecentNotes = true,
-            SongTimeSeconds = sampleMap.DurationSeconds
-        }, cache, useRawPpRank: true);
-
-        var projectedRank = projection.ProjectedRank;
-        if (!projectedRank.HasValue || projectedRank.Value <= 0)
-        {
-            return null;
-        }
-
-        var selectedRanks = BuildPreviewRankSelection(projectedRank.Value, Math.Max(1, config.VisiblePlayerCount));
-        return cache.FindFirstMissingPageInRange(selectedRanks.Min(), selectedRanks.Max(), reverse: false);
+        return cache.FindFirstMissingPageInRange(lowerRank, upperRank, reverse: false);
     }
 
-    private static int? ResolveCachedPreviewRank(LeaderboardSessionCache cache, double targetPp, int targetScore)
+    private static (int Lower, int Upper) FindPreviewRankBounds(LeaderboardSessionCache cache, double target, bool rankByPp)
     {
-        var rows = cache.ScoresByRank.Values
-            .Where(row => row.Rank > 0)
-            .OrderBy(row => row.Rank)
-            .ToList();
-        if (rows.Count == 0)
+        var lower = 1;
+        var upper = cache.TotalScores > 0
+            ? cache.TotalScores + 1
+            : GetMaxPreviewPage(cache) * Math.Max(1, cache.ItemsPerPage) + 1;
+        foreach (var row in cache.ScoresByRank.Values.OrderBy(row => row.Rank))
         {
-            return null;
-        }
+            var value = rankByPp ? row.Pp.GetValueOrDefault() : row.ModifiedScore;
+            if (row.Rank <= 0 || value <= 0d) continue;
 
-        var ppRows = cache.Ranked
-            ? rows.Where(row => row.Pp.GetValueOrDefault() > 0).ToList()
-            : new List<BeatLeaderScoreRow>();
-        if (ppRows.Count == 0)
-        {
-            foreach (var row in rows)
+            if (target > value)
             {
-                if (targetScore >= row.ModifiedScore)
-                {
-                    return row.Rank;
-                }
+                upper = row.Rank;
+                break;
             }
 
-            return null;
+            lower = row.Rank + 1;
         }
 
-        var first = ppRows[0];
-        if (targetPp >= first.Pp.GetValueOrDefault())
-        {
-            return first.Rank;
-        }
-
-        foreach (var range in BuildPreviewPagePpRanges(cache))
-        {
-            if (!range.Contains(targetPp))
-            {
-                continue;
-            }
-
-            var pageRows = ppRows
-                .Where(row => cache.GetPageForRank(row.Rank) == range.Page)
-                .OrderBy(row => row.Rank)
-                .ToList();
-            foreach (var row in pageRows)
-            {
-                if (targetPp >= row.Pp.GetValueOrDefault())
-                {
-                    return row.Rank;
-                }
-            }
-
-            return pageRows.Count > 0 ? pageRows[pageRows.Count - 1].Rank + 1 : null;
-        }
-
-        return null;
+        return (lower, Math.Max(lower, upper));
     }
 
-    private static int? EstimatePreviewPageForPp(LeaderboardSessionCache cache, double targetPp)
+    private static int? EstimatePreviewPage(LeaderboardSessionCache cache, double target, bool rankByPp)
     {
-        var ranges = BuildPreviewPagePpRanges(cache);
+        var ranges = BuildPreviewPageRanges(cache, rankByPp);
         if (ranges.Count == 0)
         {
             return null;
         }
 
         var maxPage = GetMaxPreviewPage(cache);
-        if (targetPp >= ranges[0].MaxPp)
+        if (target >= ranges[0].MaxValue)
         {
             return 1;
-        }
-
-        foreach (var range in ranges)
-        {
-            if (range.Contains(targetPp))
-            {
-                return range.Page;
-            }
         }
 
         for (var i = 0; i < ranges.Count - 1; i++)
         {
             var upper = ranges[i];
             var lower = ranges[i + 1];
-            if (targetPp < upper.MinPp && targetPp > lower.MaxPp)
+            if (target < upper.MinValue && target >= lower.MaxValue)
             {
                 var pageSpan = Math.Max(1, lower.Page - upper.Page);
-                var ppSpan = Math.Max(0.001d, upper.MinPp - lower.MaxPp);
-                var t = Math.Max(0d, Math.Min(1d, (upper.MinPp - targetPp) / ppSpan));
+                var valueSpan = Math.Max(0.001d, upper.MinValue - lower.MaxValue);
+                var t = Math.Max(0d, Math.Min(1d, (upper.MinValue - target) / valueSpan));
                 return ClampPreviewPage(upper.Page + (int)Math.Round(pageSpan * t), maxPage);
             }
         }
 
         var last = ranges[ranges.Count - 1];
-        if (targetPp < last.MinPp)
+        if (target < last.MinValue)
         {
-            var dropPerPage = EstimatePreviewPpDropPerPage(ranges, last);
-            var extraPages = Math.Max(1, (int)Math.Ceiling((last.MinPp - targetPp) / dropPerPage));
+            var dropPerPage = EstimatePreviewValueDropPerPage(ranges, last);
+            var extraPages = Math.Max(1, (int)Math.Ceiling((last.MinValue - target) / dropPerPage));
             return ClampPreviewPage(last.Page + extraPages, maxPage);
         }
 
-        var first = ranges[0];
-        if (targetPp > first.MaxPp)
-        {
-            return ClampPreviewPage(first.Page - 1, maxPage);
-        }
-
+        // If the estimate lands on a cached page, search for the missing rows in the rank interval.
         return null;
     }
 
-    private static int? FindNearestUnfetchedPreviewPage(LeaderboardSessionCache cache, int estimatedPage)
-    {
-        var maxPage = GetMaxPreviewPage(cache);
-        var target = ClampPreviewPage(estimatedPage, maxPage);
-        if (!cache.FetchedPages.Contains(target))
-        {
-            return target;
-        }
-
-        return null;
-    }
-
-    private static IReadOnlyList<PreviewPagePpRange> BuildPreviewPagePpRanges(LeaderboardSessionCache cache)
+    private static IReadOnlyList<PreviewPageRange> BuildPreviewPageRanges(LeaderboardSessionCache cache, bool rankByPp)
     {
         return cache.ScoresByRank.Values
-            .Where(row => row.Rank > 0 && row.Pp.GetValueOrDefault() > 0)
+            .Where(row => row.Rank > 0 && (!rankByPp || row.Pp.GetValueOrDefault() > 0d))
             .GroupBy(row => cache.GetPageForRank(row.Rank))
             .Select(group =>
             {
-                var values = group.Select(row => row.Pp!.Value).ToList();
-                return new PreviewPagePpRange(group.Key, values.Min(), values.Max());
+                var values = group.Select(row => rankByPp ? row.Pp.GetValueOrDefault() : row.ModifiedScore).ToList();
+                return new PreviewPageRange(group.Key, values.Min(), values.Max());
             })
             .OrderBy(range => range.Page)
             .ToList();
     }
 
-    private static double EstimatePreviewPpDropPerPage(IReadOnlyList<PreviewPagePpRange> ranges, PreviewPagePpRange fallbackRange)
+    private static double EstimatePreviewValueDropPerPage(IReadOnlyList<PreviewPageRange> ranges, PreviewPageRange fallbackRange)
     {
         if (ranges.Count >= 2)
         {
             var previous = ranges[ranges.Count - 2];
             var last = ranges[ranges.Count - 1];
             var pageSpan = Math.Max(1, last.Page - previous.Page);
-            var drop = Math.Max(0.001d, previous.MinPp - last.MinPp);
+            var drop = Math.Max(0.001d, previous.MinValue - last.MinValue);
             return Math.Max(0.25d, drop / pageSpan);
         }
 
-        return Math.Max(0.25d, fallbackRange.MaxPp - fallbackRange.MinPp);
+        return Math.Max(0.25d, fallbackRange.MaxValue - fallbackRange.MinValue);
     }
 
     private static int GetMaxPreviewPage(LeaderboardSessionCache cache)
@@ -975,48 +1002,61 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         return Math.Max(1, Math.Min(Math.Max(1, maxPage), page));
     }
 
-    private readonly struct PreviewPagePpRange
+    private readonly struct PreviewPageRange
     {
-        public PreviewPagePpRange(int page, double minPp, double maxPp)
+        public PreviewPageRange(int page, double minValue, double maxValue)
         {
             Page = Math.Max(1, page);
-            MinPp = Math.Max(0d, minPp);
-            MaxPp = Math.Max(MinPp, maxPp);
+            MinValue = Math.Max(0d, minValue);
+            MaxValue = Math.Max(MinValue, maxValue);
         }
 
         public int Page { get; }
 
-        public double MinPp { get; }
+        public double MinValue { get; }
 
-        public double MaxPp { get; }
-
-        public bool Contains(double pp)
-        {
-            return pp >= MinPp && pp <= MaxPp;
-        }
+        public double MaxValue { get; }
     }
 
-    private async Task<bool> FetchCustomizationPreviewPageAsync(LeaderboardSessionCache cache, int page, CancellationToken cancellationToken)
+    private async Task<bool> FetchCustomizationPreviewPageAsync(
+        LeaderboardSessionCache cache,
+        IBeatLeaderApiClient client,
+        int? realmId,
+        int page,
+        CancellationToken cancellationToken)
     {
         lock (customizationPreviewSync)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (cache.FetchedPages.Contains(page) || cache.FetchedPages.Count >= MaxCustomizationPreviewPagesPerMap)
             {
                 return false;
             }
         }
 
-        var result = await apiClient.GetLeaderboardScoresAsync(
+        if (realmId.HasValue && realmId != config.ScoreSaberRealmId) return false;
+
+        var result = await client.GetLeaderboardScoresAsync(
             cache.Hash,
             cache.Difficulty,
             cache.Mode,
             page,
-            PreviewPageSize,
+            realmId.HasValue ? BeatLeaderOverlaySessionManager.ScoreSaberPageSize : PreviewPageSize,
             cancellationToken).ConfigureAwait(false);
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (!result.IsSuccess || result.Value == null)
         {
             logger.Warn("customization_preview_page_fetch_failed", result.ErrorMessage ?? $"Could not fetch preview page {page}.");
+            return false;
+        }
+
+        var container = result.Value.Container;
+        if (container == null || !container.MatchesRequestedRealm(realmId) ||
+            !string.Equals(container.SourceName, client.SourceName, StringComparison.OrdinalIgnoreCase) ||
+            result.Value.Metadata?.Page != page)
+        {
+            logger.Warn("customization_preview_page_rejected", "Response belongs to a different provider, realm, or page.");
             return false;
         }
 
@@ -1024,6 +1064,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         {
             lock (customizationPreviewSync)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 cache.ApplyPage(result.Value);
             }
 
@@ -1036,23 +1077,34 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         }
     }
 
-    private async Task ApplyCustomizationPreviewRatingsAsync(SampleBeatmapInfo sampleMap, LeaderboardSessionCache cache, CancellationToken cancellationToken)
+    private async Task LoadCustomizationPreviewRatingsAsync(
+        SampleBeatmapInfo sampleMap, LeaderboardSessionCache cache, string cacheKey, CancellationToken cancellationToken)
     {
         try
         {
-            var song = await apiClient.GetSongByHashAsync(sampleMap.Hash, cancellationToken).ConfigureAwait(false);
-            var matched = song.Value?.Difficulties
-                .FirstOrDefault(difficulty => ModeMatches(difficulty.ModeName, sampleMap.Mode) && DifficultyMatches(difficulty.DifficultyName, sampleMap.Difficulty))
-                ?? song.Value?.Difficulties.FirstOrDefault(difficulty => ModeMatches(difficulty.ModeName, sampleMap.Mode));
-            if (matched == null)
-            {
-                return;
-            }
+            var song = await beatLeaderClient.GetSongByHashAsync(sampleMap.Hash, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!song.IsSuccess || song.Value == null) return;
 
-            cache.ApplyMaxScore(matched.MaxScore);
-            cache.ApplyDifficultyRatings(matched.Stars, matched.PredictedAcc, matched.PassRating, matched.AccRating, matched.TechRating);
+            var matched = song.Value.ResolveDifficulties()
+                .FirstOrDefault(difficulty => ModeMatches(difficulty.ModeName, sampleMap.Mode) && DifficultyMatches(difficulty.DifficultyName, sampleMap.Difficulty));
+
+            lock (customizationPreviewSync)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (matched != null)
+                {
+                    cache.ApplyMaxScore(matched.MaxScore);
+                    cache.ApplyDifficultyRatings(matched.Stars, matched.PredictedAcc, matched.PassRating, matched.AccRating, matched.TechRating);
+                }
+
+                if (customizationPreviewCaches.TryGetValue(cacheKey, out var current) && ReferenceEquals(cache, current))
+                {
+                    customizationPreviewRatingsChecked.Add(cacheKey);
+                }
+            }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.Warn("customization_preview_ratings_fetch_failed", ex.Message);
         }
@@ -1062,16 +1114,12 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         SampleBeatmapInfo sampleMap,
         LeaderboardSessionCache cache,
         int projectedRank,
-        string displayName,
-        double pp,
+        double? pp,
         double accuracy,
-        int score)
+        int score,
+        string localModifiers)
     {
-        var targetRows = Math.Max(0, config.VisiblePlayerCount);
-        if (targetRows == 0)
-        {
-            return Array.Empty<OverlayRowViewModel>();
-        }
+        const int targetRows = OverlayConfig.MaxVisiblePlayerCount;
 
         var selectedRanks = BuildPreviewRankSelection(projectedRank, targetRows);
         var rows = cache.GetNearbyRows(projectedRank, targetRows + 4)
@@ -1092,9 +1140,9 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         rows.Add(new OverlayRowViewModel
         {
             Rank = projectedRank,
-            PlayerName = displayName,
-            ValueText = FormatCustomizationPreviewValue(cache, pp, score),
-            Modifiers = BuildCustomizationPreviewSampleModifiers(cache),
+            PlayerName = OverlayStateMachine.PlayerLabel,
+            ValueText = OverlayStateMachine.FormatRowPp(cache, pp, isLocalPlayer: true),
+            Modifiers = localModifiers,
             Accuracy = accuracy,
             Score = score,
             IsLocalPlayer = true,
@@ -1128,24 +1176,14 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 
     private static OverlayRowViewModel ToCustomizationPreviewRow(SampleBeatmapInfo sampleMap, LeaderboardSessionCache cache, BeatLeaderScoreRow row, int displayRank)
     {
-        var rowPp = row.Pp.GetValueOrDefault();
-        if (cache.Ranked && (!sampleMap.HasBeatLeaderLookup || rowPp <= 0d))
-        {
-            var accuracy = NormalizeAccuracy(row.Accuracy);
-            rowPp = cache.UsesScoreSaberPpCurve
-                ? ScoreSaberPpCalculator.Calculate(cache.StarRating ?? EstimateSampleStars(sampleMap), accuracy)
-                : cache.HasBeatLeaderRatings || !sampleMap.HasBeatLeaderLookup
-                    ? EstimatePreviewPp(sampleMap, accuracy, cache, row.ModifiedScore)
-                    : rowPp;
-        }
-
         return new OverlayRowViewModel
         {
             Rank = displayRank,
             PlayerId = row.PlayerId,
             PlayerName = SanitizeCustomizationPreviewPlayerName(row.PlayerName, displayRank, sampleMap.HasBeatLeaderLookup),
-            ValueText = FormatCustomizationPreviewValue(cache, rowPp, row.ModifiedScore),
-            Accuracy = row.Accuracy,
+            ValueText = OverlayStateMachine.FormatRowPp(cache, row.Pp, isLocalPlayer: false),
+            Modifiers = row.Modifiers,
+            Accuracy = cache.DisplayAccuracy(row, sampleMap.LocalMaxScore ?? EstimateMaxScore(sampleMap.NoteCount)),
             Score = row.ModifiedScore > 0 ? row.ModifiedScore : null,
             IsLocalPlayer = false,
             IsProjected = false
@@ -1156,17 +1194,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
     {
         if (allowRealLeaderboardName && !string.IsNullOrWhiteSpace(playerName))
         {
-            return playerName.Trim();
-        }
-
-        if (string.Equals(playerName, "darkrelicer", StringComparison.OrdinalIgnoreCase))
-        {
-            return "darkrelicer";
-        }
-
-        if (string.Equals(playerName, "built with Codex", StringComparison.OrdinalIgnoreCase))
-        {
-            return "built with Codex";
+            return playerName!.Trim();
         }
 
         return BuildPreviewGenericPlayerName(displayRank);
@@ -1175,18 +1203,6 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
     private static string BuildPreviewGenericPlayerName(int rank)
     {
         return "Player " + Math.Max(1, rank).ToString(CultureInfo.InvariantCulture);
-    }
-
-    private static string FormatCustomizationPreviewValue(LeaderboardSessionCache cache, double pp, int score)
-    {
-        if (!cache.Ranked)
-        {
-            return string.Empty;
-        }
-
-        return pp > 0d
-            ? pp.ToString("0.0", CultureInfo.InvariantCulture) + "pp"
-            : "--";
     }
 
     private static string BuildCustomizationPreviewSampleModifiers(LeaderboardSessionCache cache)
@@ -1223,38 +1239,25 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 
     private static int ResolvePreviewRank(LeaderboardSessionCache cache, double pp, int score, double accuracy)
     {
-        var rows = cache.ScoresByRank.Values.OrderBy(row => row.Rank).ToList();
-        if (rows.Count == 0)
-        {
-            return 1;
-        }
+        if (!cache.HasUsableRows) return 1;
+        if (accuracy <= 0d && cache.TotalScores > 0) return cache.TotalScores + 1;
 
-        if (accuracy <= 0d && cache.TotalScores > 0)
-        {
-            return cache.TotalScores + 1;
-        }
-
-        foreach (var row in rows)
-        {
-            var rowPp = row.Pp.GetValueOrDefault();
-            if (cache.Ranked && rowPp > 0 && pp >= rowPp)
-            {
-                return row.Rank;
-            }
-
-            if ((!cache.Ranked || rowPp <= 0) && score >= row.ModifiedScore)
-            {
-                return row.Rank;
-            }
-        }
-
-        var fallback = rows[rows.Count - 1].Rank + 1;
-        return cache.TotalScores > 0 ? Math.Min(fallback, cache.TotalScores + 1) : fallback;
+        var rankByPp = cache.Ranked && cache.RankByPp;
+        var (lower, upper) = FindPreviewRankBounds(cache, rankByPp ? pp : score, rankByPp);
+        return lower == upper || upper > cache.TotalScores ? lower : upper;
     }
 
-    private static string BuildCustomizationPreviewCacheKey(SampleBeatmapInfo sampleMap, string leaderboardSource)
+    private string BuildCustomizationPreviewCacheKey(SampleBeatmapInfo sampleMap, string leaderboardSource)
     {
-        var source = string.IsNullOrWhiteSpace(leaderboardSource) ? "BeatLeader" : leaderboardSource.Trim();
+        var realmId = string.Equals(leaderboardSource, "ScoreSaber", StringComparison.OrdinalIgnoreCase)
+            ? config.ScoreSaberRealmId
+            : (int?)null;
+        return BuildCustomizationPreviewCacheKey(sampleMap, realmId);
+    }
+
+    private static string BuildCustomizationPreviewCacheKey(SampleBeatmapInfo sampleMap, int? realmId)
+    {
+        var source = realmId.HasValue ? $"ScoreSaber:{realmId.Value}" : "BeatLeader";
         return $"{source}:{sampleMap.Hash}:{sampleMap.Difficulty}:{sampleMap.Mode}";
     }
 
@@ -1275,7 +1278,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             return string.Empty;
         }
 
-        return value.Replace(" ", string.Empty).Replace("+", "Plus").Trim();
+        return value!.Replace(" ", string.Empty).Replace("+", "Plus")!.Trim();
     }
 
     private static LeaderboardSessionCache BuildSampleLeaderboardCache(
@@ -1311,12 +1314,6 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             Data = BuildSampleRows(maxScore, targetAccuracy, sampleMap, estimatedStars, allowRankedPreview, useScoreSaberCurve)
         });
 
-        if (allowRankedPreview)
-        {
-            var (passRating, accRating, techRating) = ResolveSampleBeatLeaderRatings(sampleMap, estimatedStars);
-            cache.ApplyDifficultyRatings(estimatedStars, 0.965d, passRating, accRating, techRating);
-        }
-
         return cache;
     }
 
@@ -1338,11 +1335,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             var t = totalRows <= 1 ? 0d : (double)i / (totalRows - 1);
             var rowAccuracy = Math.Max(floorAccuracy, topAccuracy - (Math.Pow(t, 0.593d) * (topAccuracy - floorAccuracy)));
             var score = Math.Max(1, (int)Math.Round(maxScore * rowAccuracy, MidpointRounding.AwayFromZero));
-            var pp = allowRankedPreview
-                ? useScoreSaberCurve
-                    ? ScoreSaberPpCalculator.Calculate(estimatedStars, rowAccuracy)
-                    : EstimatePreviewPp(sampleMap, rowAccuracy, estimatedStars)
-                : 0d;
+            var pp = allowRankedPreview ? SyntheticPreviewPp(estimatedStars, rowAccuracy) : 0d;
             rows.Add(new BeatLeaderScoreDto
             {
                 Id = rank,
@@ -1359,12 +1352,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
                 Player = new BeatLeaderPlayerDto
                 {
                     Id = "sample-" + rank.ToString(),
-                    Name = rank switch
-                    {
-                        1 => "darkrelicer",
-                        2 => "built with Codex",
-                        _ => "Player " + rank.ToString()
-                    }
+                    Name = "Player " + rank.ToString()
                 }
             });
         }
@@ -1372,7 +1360,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         return rows;
     }
 
-    private static int EstimateMaxScore(int noteCount)
+    internal static int EstimateMaxScore(int noteCount)
     {
         noteCount = Math.Max(1, noteCount);
         if (noteCount == 1)
@@ -1406,210 +1394,14 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         return Math.Max(1d, Math.Min(16d, density + difficultyBonus + lengthBonus));
     }
 
-    private static double EstimatePreviewPp(SampleBeatmapInfo sampleMap, double accuracy, LeaderboardSessionCache cache, int? score = null)
+    // Bundled fictional maps only need sample values to demonstrate the layout.
+    private static double SyntheticPreviewPp(double stars, double accuracy) => stars * 50d * accuracy;
+
+    private static double? EstimatePreviewPp(SampleBeatmapInfo sampleMap, double accuracy, LeaderboardSessionCache cache)
     {
-        if (!cache.Ranked)
-        {
-            return 0d;
-        }
-
-        var estimatedStars = cache.StarRating ?? EstimateSampleStars(sampleMap);
-        if (cache.UsesScoreSaberPpCurve)
-        {
-            return ScoreSaberPpCalculator.Calculate(estimatedStars, accuracy);
-        }
-
-        if (cache.HasBeatLeaderRatings || !sampleMap.HasBeatLeaderLookup)
-        {
-            var sampleRatings = ResolveSampleBeatLeaderRatings(sampleMap, estimatedStars);
-            return EstimatePreviewPp(
-                accuracy,
-                cache.PassRating ?? sampleRatings.PassRating,
-                cache.AccRating ?? sampleRatings.AccRating,
-                cache.TechRating ?? sampleRatings.TechRating);
-        }
-
-        if (TryEstimatePreviewPpFromLeaderboard(accuracy, score, cache, out var leaderboardPp))
-        {
-            return leaderboardPp;
-        }
-
-        var fallbackRatings = ResolveSampleBeatLeaderRatings(sampleMap, estimatedStars);
-        return EstimatePreviewPp(
-            accuracy,
-            cache.PassRating ?? fallbackRatings.PassRating,
-            cache.AccRating ?? fallbackRatings.AccRating,
-            cache.TechRating ?? fallbackRatings.TechRating);
-    }
-
-    private static bool TryEstimatePreviewPpFromLeaderboard(double accuracy, int? score, LeaderboardSessionCache cache, out double pp)
-    {
-        pp = 0d;
-        if (!cache.Ranked)
-        {
-            return false;
-        }
-
-        var rows = cache.ScoresByRank.Values
-            .Where(row => row.Pp.GetValueOrDefault() > 0)
-            .Select(row => new PreviewPpAnchor(
-                NormalizeAccuracy(row.Accuracy),
-                row.ModifiedScore,
-                row.Pp.GetValueOrDefault()))
-            .Where(anchor => anchor.Pp > 0 && (anchor.Accuracy > 0 || anchor.Score > 0))
-            .OrderByDescending(anchor => anchor.Accuracy > 0 ? anchor.Accuracy : double.NegativeInfinity)
-            .ThenByDescending(anchor => anchor.Score)
-            .ToList();
-        if (rows.Count == 0)
-        {
-            return false;
-        }
-
-        var targetAccuracy = Clamp01(accuracy);
-        if (targetAccuracy <= 0d)
-        {
-            pp = 0d;
-            return true;
-        }
-
-        var accuracyRows = rows.Where(anchor => anchor.Accuracy > 0).ToList();
-        if (accuracyRows.Count > 0)
-        {
-            pp = InterpolatePreviewPpByAccuracy(targetAccuracy, accuracyRows);
-            return true;
-        }
-
-        if (score.GetValueOrDefault() <= 0)
-        {
-            return false;
-        }
-
-        pp = InterpolatePreviewPpByScore(score.Value, rows.OrderByDescending(anchor => anchor.Score).ToList());
-        return true;
-    }
-
-    private static double InterpolatePreviewPpByAccuracy(double accuracy, IReadOnlyList<PreviewPpAnchor> rows)
-    {
-        if (rows.Count == 1)
-        {
-            return ExtrapolatePreviewPpBelowLowestAccuracy(accuracy, rows[0]);
-        }
-
-        if (accuracy >= rows[0].Accuracy)
-        {
-            return ExtrapolatePreviewPpByAccuracy(accuracy, rows[0], rows[1]);
-        }
-
-        var lastIndex = rows.Count - 1;
-        if (accuracy <= rows[lastIndex].Accuracy)
-        {
-            return ExtrapolatePreviewPpBelowLowestAccuracy(accuracy, rows[lastIndex]);
-        }
-
-        for (var i = 0; i < rows.Count - 1; i++)
-        {
-            var high = rows[i];
-            var low = rows[i + 1];
-            if (accuracy <= high.Accuracy && accuracy >= low.Accuracy)
-            {
-                var denominator = high.Accuracy - low.Accuracy;
-                if (denominator <= 0d)
-                {
-                    return Math.Max(0d, low.Pp);
-                }
-
-                var t = (accuracy - low.Accuracy) / denominator;
-                return Math.Max(0d, low.Pp + ((high.Pp - low.Pp) * t));
-            }
-        }
-
-        return Math.Max(0d, rows[lastIndex].Pp);
-    }
-
-    private static double InterpolatePreviewPpByScore(int score, IReadOnlyList<PreviewPpAnchor> rows)
-    {
-        if (rows.Count == 1)
-        {
-            return ExtrapolatePreviewPpBelowLowestScore(score, rows[0]);
-        }
-
-        if (score >= rows[0].Score)
-        {
-            return ExtrapolatePreviewPpByScore(score, rows[0], rows[1]);
-        }
-
-        var lastIndex = rows.Count - 1;
-        if (score <= rows[lastIndex].Score)
-        {
-            return ExtrapolatePreviewPpBelowLowestScore(score, rows[lastIndex]);
-        }
-
-        for (var i = 0; i < rows.Count - 1; i++)
-        {
-            var high = rows[i];
-            var low = rows[i + 1];
-            if (score <= high.Score && score >= low.Score)
-            {
-                var denominator = high.Score - low.Score;
-                if (denominator <= 0)
-                {
-                    return Math.Max(0d, low.Pp);
-                }
-
-                var t = (double)(score - low.Score) / denominator;
-                return Math.Max(0d, low.Pp + ((high.Pp - low.Pp) * t));
-            }
-        }
-
-        return Math.Max(0d, rows[lastIndex].Pp);
-    }
-
-    private static double ExtrapolatePreviewPpBelowLowestAccuracy(double accuracy, PreviewPpAnchor lowest)
-    {
-        if (lowest.Accuracy <= 0d || lowest.Pp <= 0d || accuracy <= 0d)
-        {
-            return 0d;
-        }
-
-        const double lowAccuracyPower = 7d;
-        var ratio = Clamp01(accuracy / lowest.Accuracy);
-        return Math.Max(0d, lowest.Pp * Math.Pow(ratio, lowAccuracyPower));
-    }
-
-    private static double ExtrapolatePreviewPpBelowLowestScore(int score, PreviewPpAnchor lowest)
-    {
-        if (lowest.Score <= 0 || lowest.Pp <= 0d || score <= 0)
-        {
-            return 0d;
-        }
-
-        const double lowScorePower = 7d;
-        var ratio = Clamp01(score / (double)lowest.Score);
-        return Math.Max(0d, lowest.Pp * Math.Pow(ratio, lowScorePower));
-    }
-
-    private static double ExtrapolatePreviewPpByAccuracy(double accuracy, PreviewPpAnchor high, PreviewPpAnchor low)
-    {
-        var denominator = high.Accuracy - low.Accuracy;
-        if (Math.Abs(denominator) <= 0.000001d)
-        {
-            return Math.Max(0d, low.Pp);
-        }
-
-        var slope = (high.Pp - low.Pp) / denominator;
-        return Math.Max(0d, low.Pp + ((accuracy - low.Accuracy) * slope));
-    }
-
-    private static double ExtrapolatePreviewPpByScore(int score, PreviewPpAnchor high, PreviewPpAnchor low)
-    {
-        var denominator = high.Score - low.Score;
-        if (denominator == 0)
-        {
-            return Math.Max(0d, low.Pp);
-        }
-
-        var slope = (high.Pp - low.Pp) / denominator;
-        return Math.Max(0d, low.Pp + ((score - low.Score) * slope));
+        if (!cache.Ranked || !cache.SupportsPp) return null;
+        if (!sampleMap.HasBeatLeaderLookup) return SyntheticPreviewPp(EstimateSampleStars(sampleMap), accuracy);
+        return cache.Curve?.Calculate(accuracy, cache.StarRating.GetValueOrDefault(), cache.PositiveModifiers, false);
     }
 
     private static double NormalizeAccuracy(double? accuracy)
@@ -1638,101 +1430,14 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         return value;
     }
 
-    private readonly struct PreviewPpAnchor
-    {
-        public PreviewPpAnchor(double accuracy, int score, double pp)
-        {
-            Accuracy = accuracy;
-            Score = Math.Max(0, score);
-            Pp = Math.Max(0d, pp);
-        }
-
-        public double Accuracy { get; }
-
-        public int Score { get; }
-
-        public double Pp { get; }
-    }
-
-    private static double EstimatePreviewPp(SampleBeatmapInfo sampleMap, double accuracy, double estimatedStars)
-    {
-        var (passRating, accRating, techRating) = ResolveSampleBeatLeaderRatings(sampleMap, estimatedStars);
-        return EstimatePreviewPp(
-            accuracy,
-            passRating,
-            accRating,
-            techRating);
-    }
-
-    private static (double PassRating, double AccRating, double TechRating) ResolveSampleBeatLeaderRatings(SampleBeatmapInfo sampleMap, double stars)
-    {
-        if (sampleMap.HasBeatLeaderRatingComponents)
-        {
-            return (
-                sampleMap.BeatLeaderPassRating.GetValueOrDefault(),
-                sampleMap.BeatLeaderAccRating.GetValueOrDefault(),
-                sampleMap.BeatLeaderTechRating.GetValueOrDefault());
-        }
-
-        var rating = Math.Max(0d, stars);
-        return (rating, rating, rating);
-    }
-
-    private static double EstimatePreviewPp(double accuracy, double passRating, double accRating, double techRating)
-    {
-        if (accuracy <= 0d)
-        {
-            return 0d;
-        }
-
-        var accCurve = BeatLeaderSampleAccCurveValue(accuracy);
-        var passPp = Math.Max(0d, (15.2d * Math.Exp(Math.Pow(passRating, 1d / 2.62d))) - 30d);
-        var accPp = accCurve * accRating * 34d;
-        var techPp = Math.Exp(1.9d * accuracy) * 1.08d * techRating;
-        var rawPp = passPp + accPp + techPp;
-        const double scale = 650d;
-        return rawPp <= 0d ? 0d : (scale * Math.Pow(rawPp, 1.3d)) / Math.Pow(scale, 1.3d);
-    }
-
-    private static double BeatLeaderSampleAccCurveValue(double accuracy)
-    {
-        var clamped = Clamp01(accuracy);
-        for (var i = 1; i < BeatLeaderSampleAccCurve.Length; i++)
-        {
-            var previous = BeatLeaderSampleAccCurve[i - 1];
-            var current = BeatLeaderSampleAccCurve[i];
-            if (clamped > previous.Accuracy || clamped < current.Accuracy)
-            {
-                continue;
-            }
-
-            var denominator = current.Accuracy - previous.Accuracy;
-            if (Math.Abs(denominator) <= 0.0000001d)
-            {
-                return current.Value;
-            }
-
-            var t = (clamped - previous.Accuracy) / denominator;
-            return previous.Value + (t * (current.Value - previous.Value));
-        }
-
-        return BeatLeaderSampleAccCurve[BeatLeaderSampleAccCurve.Length - 1].Value;
-    }
-
-    private static double EstimatePpStep(SampleBeatmapInfo sampleMap, int distance)
-    {
-        var stars = EstimateSampleStars(sampleMap);
-        return Math.Max(0.4d, stars * distance * 0.18d);
-    }
-
     public void SetMenuPreviewVisible(bool visible)
     {
         EnsureOverlayInitialized();
         if (!visible)
         {
             overlayRenderer?.SetCustomizationPreviewActive(false);
-            overlayRenderer?.SetWorldVisible(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && config.Enabled && !hudSuppressedByGame && sessionActive && !isPaused);
-            overlayRenderer?.SetGameplayActive(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && sessionActive);
+            overlayRenderer?.SetWorldVisible(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && config.Enabled && !hudSuppressedByGame && SessionStartingOrActive);
+            overlayRenderer?.SetGameplayActive(IsLikelyGameplayScene(SceneManager.GetActiveScene().name) && SessionStartingOrActive);
             return;
         }
 
@@ -1757,7 +1462,8 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             return false;
         }
 
-        logger.Info("runtime_restart_session_resuming", "ScoreController updated while no overlay session was active; restarting from last detected beatmap.");
+        if (config.DebugLogging)
+            logger.Info("runtime_restart_session_resuming", "ScoreController updated while no overlay session was active; restarting from last detected beatmap.");
         StartDetectedSong(CloneBeatmapSessionInfo(lastDetectedBeatmap));
         return true;
     }
@@ -1792,6 +1498,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
                 }
             }
 
+            var sessionStartedAt = config.DebugLogging ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             var result = await sessionManager.StartAsync(
                 beatmap,
                 resolvedPlayerId,
@@ -1799,7 +1506,8 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 
             if (!IsCurrentSession(cancellationToken)) return;
 
-            logger.Info("runtime_session_start_result", result.IsStarted ? $"{apiClient.SourceName} session started." : result.ErrorMessage ?? $"{apiClient.SourceName} session did not start.");
+            if (config.DebugLogging)
+                logger.Info("runtime_session_start_result", $"{apiClient.SourceName} {beatmap.Difficulty}/{beatmap.Mode} started={result.IsStarted} rows={result.Cache?.ScoresByRank.Count ?? 0} elapsedMs={ElapsedMilliseconds(sessionStartedAt):0} HUD hidden={hudSuppressedByGame} replay={activeReplayMode}");
 
             if (!result.IsStarted)
             {
@@ -1811,45 +1519,40 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
                 return;
             }
 
+            activeLeaderboard = result.Cache;
+            if (awaitingFirstScore)
+                SetRendererViewModel(GameplayEntrance.CreateView(config, apiClient.SourceName, activeModifiers, activeLeaderboard));
+            if (pendingScoreData != null)
+            {
+                ApplyRuntimeMaxScore(pendingScoreData);
+                pendingScoreData = null;
+            }
             sessionActive = true;
             overlayRenderer?.SetGameplayActive(true);
-            overlayRenderer?.SetReplayModeRenderingEnabled(activeReplayMode);
             overlayRenderer?.SetHudSuppressed(hudSuppressedByGame);
-            var update = sessionManager.Update(new BeatmapRunState
-            {
-                CurrentScore = 0,
-                CurrentModifiedScore = 0,
-                SongProgressRatio = 0,
-                HasRecentNotes = true,
-                SongTimeSeconds = 0,
-                IsReplayMode = activeReplayMode,
-                IsFailedWithNoFail = levelFailedWithNoFail,
-                ActiveModifiers = activeModifiers
-            });
-            if (activeReplayMode)
-            {
-                update.ViewModel.Mode = OverlayMode.Expanded;
-            }
-
-            SetRendererViewModel(update.ViewModel);
             overlayRenderer?.SetWorldVisible(config.Enabled && !hudSuppressedByGame);
-            logger.Info("runtime_overlay_snapshot", FormatViewModel(update.ViewModel));
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            logger.Info("runtime_session_cancelled", "Cancelled previous BeatLeader session startup.");
+            if (config.DebugLogging)
+                logger.Info("runtime_session_cancelled", "Cancelled previous session startup.");
         }
         catch (Exception ex)
         {
             if (!IsCurrentSession(cancellationToken)) return;
             lastDetectedBeatmap = null;
             logger.Error("runtime_session_start_failed", ex.ToString());
+            SetRendererViewModel(OverlayViewModel.Hidden());
+            overlayRenderer?.SetWorldVisible(false);
+            overlayRenderer?.SetGameplayActive(false);
+            overlayRenderer?.SetHudSuppressed(false);
         }
         finally
         {
             if (IsCurrentSession(cancellationToken))
             {
                 sessionStartupInFlight = false;
+                pendingScoreData = null;
             }
         }
     }
@@ -1871,14 +1574,16 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         var configuredPlayerId = Environment.GetEnvironmentVariable("SCORESABER_PLAYER_ID");
         if (IsLikelyScoreSaberPlayerId(configuredPlayerId))
         {
-            logger.Info("runtime_scoresaber_player_id_resolved", "Resolved ScoreSaber player id from SCORESABER_PLAYER_ID.");
+            if (config.DebugLogging)
+                logger.Info("runtime_scoresaber_player_id_resolved", "Resolved ScoreSaber player id from SCORESABER_PLAYER_ID.");
             return configuredPlayerId!.Trim();
         }
 
         var localPlatformId = TryResolveBeatSaberPlatformUserId();
         if (IsLikelyScoreSaberPlayerId(localPlatformId))
         {
-            logger.Info("runtime_scoresaber_player_id_resolved", "Resolved ScoreSaber player id from local Beat Saber platform user id.");
+            if (config.DebugLogging)
+                logger.Info("runtime_scoresaber_player_id_resolved", "Resolved ScoreSaber player id from local Beat Saber platform user id.");
             return localPlatformId!.Trim();
         }
 
@@ -1937,7 +1642,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             return false;
         }
 
-        var trimmed = value.Trim();
+        var trimmed = value!.Trim();
         return trimmed.Length >= 8
             && trimmed.Length <= 32
             && trimmed.All(char.IsDigit);
@@ -2001,7 +1706,8 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 
             if (!string.IsNullOrWhiteSpace(candidate))
             {
-                logger.Info("runtime_local_player_id_resolved", "Resolved BeatLeader player id from local replay metadata.");
+                if (config.DebugLogging)
+                    logger.Info("runtime_local_player_id_resolved", "Resolved BeatLeader player id from local replay metadata.");
                 return candidate.Trim();
             }
         }
@@ -2016,7 +1722,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
     private static bool IsLikelyBeatLeaderPlayerId(string? value)
     {
         return !string.IsNullOrWhiteSpace(value)
-            && value.Trim().Length >= 16
+            && value!.Trim().Length >= 16
             && value.Trim().Length <= 20
             && value.Trim().All(char.IsDigit);
     }
@@ -2042,7 +1748,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         }
 
         var now = DateTimeOffset.UtcNow;
-        if (now - lastRuntimePageFetchUtc < TimeSpan.FromSeconds(ResolveRuntimePageFetchCooldownSeconds()))
+        if (now - lastRuntimePageFetchUtc < RuntimeFetchInterval)
         {
             return;
         }
@@ -2067,13 +1773,8 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         }
     }
 
-    private double ResolveRuntimePageFetchCooldownSeconds()
-    {
-        var updateInterval = Math.Max(0.25d, Math.Min(3.0d, config.UpdateIntervalSeconds));
-        return IsScoreSaberMode()
-            ? Math.Max(1.0d, updateInterval)
-            : updateInterval;
-    }
+    private TimeSpan RuntimeFetchInterval =>
+        TimeSpan.FromSeconds(IsScoreSaberMode() ? ScoreSaberRequestInterval : 1d);
 
     private BeatmapRunState BuildRunState(object scoreController, DateTimeOffset now)
     {
@@ -2087,32 +1788,36 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             activeSongLengthSeconds = songLength;
         }
 
-        if (!activeReplayMode && !runtimeBeatmapTimelineLoadAttempted)
+        if (!runtimeBeatmapTimelineLoadAttempted)
         {
             EnsureRuntimeTimelineLoaded(scoreController);
         }
         var progress = songLength > 0 ? Math.Max(0, Math.Min(1, songTime / songLength)) : 0;
         var currentScore = ReadInt(scoreController, "multipliedScore", "_multipliedScore") ?? 0;
         var currentModifiedScore = ReadInt(scoreController, "modifiedScore", "_modifiedScore") ?? 0;
-        if (!levelFailedWithNoFail && ShouldInferNoFailPenaltyFromScore(currentScore, currentModifiedScore))
+        if (!levelFailedWithNoFail && !activeReplayMode && BeatLeaderModifierPolicy.HasNoFail(activeModifiers))
         {
-            MarkLevelFailed();
+            // The game latches this even when no score has been earned at the time of failure.
+            var energyCounter = ReadMember(scoreController, "_gameEnergyCounter", "gameEnergyCounter");
+            if (ReadBool(energyCounter, "_didReach0Energy", "didReach0Energy")
+                ?? ShouldInferNoFailPenaltyFromScore(currentScore, currentModifiedScore))
+                MarkLevelFailed();
         }
 
-        var immediateMaxPossible = ReadInt(
-            scoreController,
-            "immediateMaxPossibleModifiedScore",
-            "_immediateMaxPossibleModifiedScore",
-            "immediateMaxPossibleMultipliedScore",
-            "_immediateMaxPossibleMultipliedScore");
-        var immediateMaxPossibleValue = immediateMaxPossible.GetValueOrDefault();
+        // Replays may seek backwards. Only use the current frame's score evidence there.
+        var failedNoFail = activeReplayMode
+            ? ShouldInferNoFailPenaltyFromScore(currentScore, currentModifiedScore)
+            : levelFailedWithNoFail;
+        var rawMax = ReadInt(scoreController, "immediateMaxPossibleMultipliedScore", "_immediateMaxPossibleMultipliedScore");
+        var immediateMaxPossibleValue = rawMax is > 0 ? rawMax.Value
+            : ReadInt(scoreController, "immediateMaxPossibleModifiedScore", "_immediateMaxPossibleModifiedScore") ?? 0;
+        var accuracyScore = rawMax is > 0 ? currentScore : currentModifiedScore;
         var liveAccuracy = immediateMaxPossibleValue > 0
-            ? Math.Max(0, Math.Min(1, (double)currentModifiedScore / immediateMaxPossibleValue))
+            ? Math.Max(0, Math.Min(1, (double)accuracyScore / immediateMaxPossibleValue))
             : 0;
-        var fallbackTimelineBreak = activeReplayMode ? BreakTimelineState.Collapsed : TryResolveTimelineBreak(songTime);
-        var activeTimelineBreak = fallbackTimelineBreak;
-        var secondsUntilNextScorableNote = activeReplayMode ? double.PositiveInfinity : GetSecondsUntilNextScorableNote(songTime);
-        var hasUpcomingScorableNote = !double.IsPositiveInfinity(secondsUntilNextScorableNote);
+        var activeTimelineBreak = TryResolveTimelineBreak(songTime);
+        var secondsUntilNextScorableNote = GetSecondsUntilNextScorableNote(songTime);
+        var hasUpcomingScorableNote = activeNoteTimes.Count == 0 || !double.IsPositiveInfinity(secondsUntilNextScorableNote);
 
         return new BeatmapRunState
         {
@@ -2135,7 +1840,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             BreakWindowStartTimeSeconds = activeTimelineBreak.StartTime,
             BreakWindowEndTimeSeconds = activeTimelineBreak.EndTime,
             HasReliableRuntimeBreakDetector = activeBreakWindows.Count > 0,
-            IsFailedWithNoFail = levelFailedWithNoFail,
+            IsFailedWithNoFail = failedNoFail,
             ActiveModifiers = activeModifiers
         };
     }
@@ -2285,7 +1990,13 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 
     private void ResetRunState()
     {
+        activeLeaderboard = null;
+        pendingScoreData = null;
+        entranceProgress = 1f;
+        awaitingFirstScore = false;
+        overlayRenderer?.SetEntranceProgress(1f);
         sessionActive = false;
+        searchPending = false;
         pageFetchInFlight = false;
         sessionStartupInFlight = false;
         isPaused = false;
@@ -2298,10 +2009,8 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         activeBeatsPerMinute = null;
         hudSuppressedByGame = false;
         activeReplayMode = false;
-        pendingReplayMode = false;
+        replayViewerHidesHud = null;
         levelFailedWithNoFail = false;
-        RestoreReplayAlwaysExpandOverride();
-        sessionManager.SetRuntimeAlwaysExpand(false);
         runtimeBeatmapTimelineLoadAttempted = false;
         currentActiveBreakWindowIndex = -1;
         lastKnownSongTime = 0d;
@@ -2311,7 +2020,6 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         overlayRenderer?.SetWorldVisible(false);
         overlayRenderer?.SetHudSuppressed(false);
         overlayRenderer?.SetGameplayActive(false);
-        overlayRenderer?.SetReplayModeRenderingEnabled(false);
     }
 
     private OverlaySuppressionReason ResolveSuppressionReason(BeatmapSessionInfo beatmap)
@@ -2326,12 +2034,19 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             return OverlaySuppressionReason.Practice;
         }
 
+        if (string.IsNullOrWhiteSpace(beatmap.Hash)
+            || string.IsNullOrWhiteSpace(beatmap.Difficulty)
+            || string.IsNullOrWhiteSpace(beatmap.Mode))
+        {
+            return OverlaySuppressionReason.NoLeaderboardLevel;
+        }
+
         if (HasNoTextsAndHuds(activeModifiers))
         {
             return OverlaySuppressionReason.NoTextsAndHuds;
         }
 
-        if (beatmap.HudSuppressedByGame)
+        if (replayViewerHidesHud ?? beatmap.HudSuppressedByGame)
         {
             return OverlaySuppressionReason.NoTextsAndHuds;
         }
@@ -2359,26 +2074,25 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         sessionCancellation?.Dispose();
         sessionCancellation = null;
         sessionManager.End();
-        RestoreReplayAlwaysExpandOverride();
-        sessionManager.SetRuntimeAlwaysExpand(false);
         sessionActive = false;
+        searchPending = false;
         pageFetchInFlight = false;
         sessionStartupInFlight = false;
         lastDetectedBeatmap = null;
         lastRuntimePageFetchUtc = DateTimeOffset.MinValue;
         hudSuppressedByGame = false;
-        pendingReplayMode = false;
         overlayRenderer?.SetWorldVisible(false);
         overlayRenderer?.SetGameplayActive(false);
         overlayRenderer?.SetHudSuppressed(false);
-        overlayRenderer?.SetReplayModeRenderingEnabled(false);
         SetRendererViewModel(OverlayViewModel.Hidden());
         if (reason == OverlaySuppressionReason.ZenMode)
         {
-            logger.Info("runtime_zen_mode_suppressed", "Zen Mode is enabled; BeatRelay session will not load.");
+            if (config.DebugLogging)
+                logger.Info("runtime_zen_mode_suppressed", "Zen Mode is enabled; BeatRelay session will not load.");
         }
 
-        logger.Info("runtime_session_skipped", $"Overlay disabled for this session. reason={reason}");
+        if (config.DebugLogging)
+            logger.Info("runtime_session_skipped", $"Overlay disabled for this session. reason={reason}");
     }
 
     private static bool IsReplaySession(BeatmapSessionInfo beatmap)
@@ -2389,53 +2103,6 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         }
 
         return beatmap.ReplayScoreId.GetValueOrDefault() > 0;
-    }
-
-    private static bool IsReplayRuntimeContext(object scoreController)
-    {
-        if (IsReplayLikeObject(scoreController))
-        {
-            return true;
-        }
-
-        var candidates = new[]
-        {
-            ReadMember(scoreController, "_gameplayCoreSceneSetupData", "gameplayCoreSceneSetupData"),
-            ReadMember(scoreController, "_gameplayCoreSceneSetupData", "gameplayCoreSceneSetupData", "_levelScenesTransitionSetupData", "levelScenesTransitionSetupData"),
-            ReadMember(scoreController, "_audioTimeSyncController", "audioTimeSyncController"),
-            ReadMember(scoreController, "_beatmapObjectManager", "beatmapObjectManager"),
-            ReadMember(scoreController, "_beatmapCallbacksController", "beatmapCallbacksController")
-        };
-
-        foreach (var candidate in candidates)
-        {
-            if (IsReplayLikeObject(candidate))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsReplayLikeObject(object? value)
-    {
-        if (value == null)
-        {
-            return false;
-        }
-
-        var type = value.GetType();
-        var typeName = type.FullName ?? type.Name;
-        if (typeName.IndexOf("Replay", StringComparison.OrdinalIgnoreCase) >= 0
-            || typeName.IndexOf("BSOR", StringComparison.OrdinalIgnoreCase) >= 0)
-        {
-            return true;
-        }
-
-        return ReadBool(value, "isStartedAsReplay", "IsStartedAsReplay", "_isStartedAsReplay") == true
-            || ReadMember(value, "replayData", "_replayData", "replay", "_replay", "replayMetaData", "_replayMetaData", "replayMetadata", "_replayMetadata", "lastPlayedReplay", "LastPlayedReplay", "mainReplay", "MainReplay") != null
-            || ReadInt(value, "replayScoreId", "_replayScoreId", "scoreId", "_scoreId").GetValueOrDefault() > 0;
     }
 
     private static bool IsTimelineBreakExpanded(BeatmapRunState runState)
@@ -2451,16 +2118,20 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
     private void EnsureRuntimeTimelineLoaded(object scoreController)
     {
         runtimeBeatmapTimelineLoadAttempted = true;
-        if (activeReplayMode)
-        {
-            return;
-        }
 
         var beatmapData = ResolveRuntimeBeatmapData(scoreController);
         if (beatmapData == null)
         {
-            logger.Info("runtime_note_timing_runtime_lookup_failed", "source=beatmap_data; reason=not_found");
+            if (config.DebugLogging)
+                logger.Info("runtime_note_timing_runtime_lookup_failed", "source=beatmap_data; reason=not_found");
             return;
+        }
+
+        if (beatmapData is IReadonlyBeatmapData playable && IsScoreSaberMode())
+        {
+            // The entrance can read the notes before the server responds.
+            if (activeLeaderboard == null) pendingScoreData = playable;
+            else ApplyRuntimeMaxScore(playable);
         }
 
         var runtimeNoteTimes = NormalizeNoteTimes(
@@ -2469,16 +2140,33 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             activeBeatsPerMinute);
         if (runtimeNoteTimes.Count == 0)
         {
-            logger.Info("runtime_note_timing_runtime_lookup_failed", "source=beatmap_data; reason=no_scorable_notes");
+            if (config.DebugLogging)
+                logger.Info("runtime_note_timing_runtime_lookup_failed", "source=beatmap_data; reason=no_scorable_notes");
             return;
         }
 
         activeNoteTimes = runtimeNoteTimes;
         activeBreakWindows = BuildBreakWindows(activeNoteTimes);
         currentActiveBreakWindowIndex = -1;
-        logger.Info(
-            "runtime_note_timing_loaded",
-            $"source=beatmap_data; activeNoteTimes={activeNoteTimes.Count}; lastNoteTime={activeNoteTimes[activeNoteTimes.Count - 1]:0.000}; breakWindows={activeBreakWindows.Count}; minBreakSeconds={Math.Max(0d, config.ExpandOnBreakSeconds):0.###}");
+        if (config.DebugLogging)
+            logger.Info(
+                "runtime_note_timing_loaded",
+                $"source=beatmap_data; activeNoteTimes={activeNoteTimes.Count}; lastNoteTime={activeNoteTimes[activeNoteTimes.Count - 1]:0.000}; breakWindows={activeBreakWindows.Count}; minBreakSeconds={Math.Max(0d, config.ExpandOnBreakSeconds):0.###}");
+    }
+
+    private void ApplyRuntimeMaxScore(IReadonlyBeatmapData playable)
+    {
+        // Some real ScoreSaber boards (including the bundled Beat Saber map)
+        // report maxScore=0. Use the loaded scoring elements once per run.
+        if (activeLeaderboard is not { ReportedMaxScore: null, SourceName: "ScoreSaber" } board) return;
+        try
+        {
+            board.ApplyMaxScore(ScoreModel.ComputeMaxMultipliedScoreForBeatmap(playable));
+        }
+        catch (Exception error)
+        {
+            logger.Warn("runtime_max_score_unavailable", error.Message);
+        }
     }
 
     private object? ResolveRuntimeBeatmapData(object scoreController)
@@ -2822,11 +2510,18 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         }
 
         sessionManager.End();
-        RestoreReplayAlwaysExpandOverride();
-        sessionManager.SetRuntimeAlwaysExpand(false);
         ResetRunState();
         SetRendererViewModel(OverlayViewModel.Hidden());
-        logger.Info("runtime_session_exit", $"Overlay session ended ({reason}).");
+        if (config.DebugLogging)
+            logger.Info("runtime_session_exit", $"Overlay session ended ({reason}).");
+    }
+
+    // ScoreSaber can copy the recorded player's HUD preference into the
+    // transition data. Only BeatRelay uses the local preference during playback.
+    private static bool? ReadViewerHudPreference()
+    {
+        var model = UnityEngine.Object.FindFirstObjectByType<PlayerDataModel>();
+        return model == null ? null : model.playerData?.playerSpecificSettings?.noTextsAndHuds;
     }
 
     private void RefreshHudSuppression(object? scoreController)
@@ -2838,7 +2533,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
 
         var suppressed = HasNoTextsAndHuds(activeModifiers)
             || IsNoTextsAndHudsSettingEnabled(cachedGameplayModifiers)
-            || IsNoTextsAndHudsSettingEnabled(cachedPlayerSpecificSettings);
+            || (replayViewerHidesHud ?? IsNoTextsAndHudsSettingEnabled(cachedPlayerSpecificSettings));
 
         if (hudSuppressedByGame == suppressed)
         {
@@ -2944,6 +2639,11 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         if (IsLikelyMenuScene(to.name))
         {
             lastDetectedBeatmap = null;
+            if (sessionStartupInFlight)
+            {
+                EndActiveSession("menu");
+                return;
+            }
         }
 
         if (!sessionActive && !isPaused)
@@ -2969,21 +2669,22 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             overlayRenderer?.SetCustomizationPreviewActive(false);
         }
 
-        if (IsLikelyGameplayScene(scene.name) && (sessionActive || isPaused))
+        if (IsLikelyGameplayScene(scene.name) && (SessionStartingOrActive || isPaused))
         {
             overlayRenderer?.Configure(config);
             overlayRenderer?.SetGameplayActive(true);
             overlayRenderer?.SetHudSuppressed(hudSuppressedByGame);
             overlayRenderer?.SetWorldVisible(config.Enabled && !hudSuppressedByGame);
-            logger.Info("runtime_overlay_respawn_checked", $"Gameplay scene loaded; refreshed overlay renderer for {scene.name}.");
+            if (config.DebugLogging)
+                logger.Info("runtime_overlay_respawn_checked", $"Gameplay scene loaded; refreshed overlay renderer for {scene.name}.");
         }
     }
 
-    private void SetRendererViewModel(OverlayViewModel? viewModel)
+    private void SetRendererViewModel(OverlayViewModel? viewModel, bool immediate = false)
     {
         lastRendererViewModel = viewModel ?? OverlayViewModel.Hidden();
         EnsureOverlayInitialized();
-        overlayRenderer?.SetViewModel(lastRendererViewModel);
+        overlayRenderer?.SetViewModel(lastRendererViewModel, immediate);
     }
 
     private void EnsureOverlayInitialized()
@@ -3028,16 +2729,16 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         if (recreated)
         {
             overlayRenderer.Configure(config);
-            overlayRenderer.SetReplayModeRenderingEnabled(activeReplayMode);
             overlayRenderer.SetCustomizationPreviewActive(customizationPreviewActive && menuScene);
             overlayRenderer.SetHudSuppressed(hudSuppressedByGame);
+            overlayRenderer.SetEntranceProgress(entranceProgress);
             overlayRenderer.SetViewModel(lastRendererViewModel);
-            overlayRenderer.SetGameplayActive((gameplayScene && (sessionActive || isPaused)) || (menuScene && customizationPreviewActive));
+            overlayRenderer.SetGameplayActive((gameplayScene && (SessionStartingOrActive || isPaused)) || (menuScene && customizationPreviewActive));
             overlayRenderer.SetWorldVisible(ResolveCurrentWorldVisibility(gameplayScene, menuScene));
             logger.Warn("runtime_overlay_renderer_recreated", $"reason={recreateReason}; scene={sceneName}; sessionActive={sessionActive}; previewActive={customizationPreviewActive}");
         }
 
-        if (!overlayRenderer.gameObject.activeSelf && sessionActive)
+        if (!overlayRenderer.gameObject.activeSelf && SessionStartingOrActive)
         {
             overlayRenderer.SetGameplayActive(gameplayScene);
             overlayRenderer.SetWorldVisible(ResolveCurrentWorldVisibility(gameplayScene, menuScene));
@@ -3051,7 +2752,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             return !customizationPreviewWorldSuppressed;
         }
 
-        return gameplayScene && config.Enabled && !hudSuppressedByGame && (sessionActive || isPaused);
+        return gameplayScene && config.Enabled && !hudSuppressedByGame && (SessionStartingOrActive || isPaused);
     }
 
     private static BeatmapSessionInfo CloneBeatmapSessionInfo(BeatmapSessionInfo source)
@@ -3222,7 +2923,7 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
             var valueText = value?.ToString();
             if (!string.IsNullOrWhiteSpace(valueText))
             {
-                return valueText.Trim();
+                return valueText!.Trim();
             }
         }
 
@@ -3355,7 +3056,8 @@ public sealed class BeatSaberRuntimeCoordinator : IDisposable
         Replay,
         Practice,
         NoTextsAndHuds,
-        ZenMode
+        ZenMode,
+        NoLeaderboardLevel
     }
 }
 #endif

@@ -24,7 +24,6 @@ public sealed class OverlayStateMachine
     private IReadOnlyList<OverlayRowViewModel> lastRows = new List<OverlayRowViewModel>();
     private readonly Dictionary<int, OverlayRowViewModel> rememberedOpponentRowsByRank = new();
     private int? lastAnimatedRank;
-    private bool runtimeAlwaysExpand;
 
     public OverlayStateMachine(OverlayConfig config)
         : this(config, new ProjectionEngine(), new ConfidenceEngine(), new RankSmoother())
@@ -44,11 +43,6 @@ public sealed class OverlayStateMachine
     }
 
     public bool IsActive => cache != null;
-
-    public void SetRuntimeAlwaysExpand(bool enabled)
-    {
-        runtimeAlwaysExpand = enabled;
-    }
 
     public void StartSession(LeaderboardSessionCache sessionCache, string? playerId)
     {
@@ -86,7 +80,7 @@ public sealed class OverlayStateMachine
         lastAnimatedRank = null;
     }
 
-    public OverlayUpdateResult Update(BeatmapRunState runState)
+    public OverlayUpdateResult Update(BeatmapRunState runState, bool fetchOnly = false)
     {
         // A replay detected after live startup must not retain the viewer's row identity.
         if (runState.IsReplayMode)
@@ -116,9 +110,12 @@ public sealed class OverlayStateMachine
 
         var ppRankingEnabled = ShouldUsePpRankingMode();
         var projection = projectionEngine.Project(runState, cache, ppRankingEnabled);
-        var confidence = confidenceEngine.Evaluate(runState, projection);
         var mode = ResolveMode(runState);
-        var pageFetch = ResolvePageToFetch(projection, runState);
+        var pageFetch = ResolvePageToFetch(projection, mode);
+        // Background searches must not advance rank smoothing or row animations.
+        if (fetchOnly)
+            return new OverlayUpdateResult(OverlayViewModel.Hidden(), pageFetch.Page, pageFetch.ForceRefresh, projection);
+        var confidence = confidenceEngine.Evaluate(runState, projection);
 
         var rankText = "--";
         var animateRankChange = false;
@@ -140,7 +137,7 @@ public sealed class OverlayStateMachine
             rankText = confidence.DisplayText;
         }
 
-        var rows = BuildRows(mode, projection, ppRankingEnabled, runState);
+        var rows = BuildRows(projection, runState);
         if (rows.Count > 0)
         {
             lastRows = rows;
@@ -174,7 +171,8 @@ public sealed class OverlayStateMachine
 
     private OverlayMode ResolveMode(BeatmapRunState runState)
     {
-        if (runtimeAlwaysExpand || runState.IsReplayMode || runState.IsPaused || config.AlwaysExpand)
+        if (config.AlwaysCompact) return OverlayMode.Collapsed;
+        if (runState.IsPaused || config.AlwaysExpand)
         {
             return OverlayMode.Expanded;
         }
@@ -183,7 +181,7 @@ public sealed class OverlayStateMachine
         return shouldExpandNow ? OverlayMode.Expanded : OverlayMode.Collapsed;
     }
 
-    private (int? Page, bool ForceRefresh) ResolvePageToFetch(ProjectionResult projection, BeatmapRunState runState)
+    private (int? Page, bool ForceRefresh) ResolvePageToFetch(ProjectionResult projection, OverlayMode mode)
     {
         if (cache == null || !projection.ProjectedRank.HasValue)
         {
@@ -205,7 +203,9 @@ public sealed class OverlayStateMachine
         }
 
         var projectedRank = projection.ProjectedRank.Value;
-        var targetRows = Math.Max(0, config.VisiblePlayerCount);
+        // Prepare both windows from cache, but only request pages for the displayed rows.
+        var targetRows = mode == OverlayMode.Expanded ? config.ExpandedVisiblePlayerCount : config.VisiblePlayerCount;
+        if (config.EnableDesktopOverlay) targetRows = Math.Max(targetRows, config.ExpandedVisiblePlayerCount);
         if (targetRows == 0)
         {
             return (null, false);
@@ -250,12 +250,14 @@ public sealed class OverlayStateMachine
 
         foreach (var rank in selectedRanks.OrderBy(rank => rank))
         {
-            if (rank == projectedRank || rank <= 0 || cache.ScoresByRank.ContainsKey(rank))
+            // The projected player occupies one display slot ahead of every lower score.
+            var sourceRank = rank > projectedRank ? rank - 1 : rank;
+            if (rank == projectedRank || sourceRank <= 0 || cache.ScoresByRank.ContainsKey(sourceRank))
             {
                 continue;
             }
 
-            var page = cache.GetPageForRank(rank);
+            var page = cache.GetPageForRank(sourceRank);
             if (page >= 1)
             {
                 return page;
@@ -265,14 +267,14 @@ public sealed class OverlayStateMachine
         return null;
     }
 
-    private IReadOnlyList<OverlayRowViewModel> BuildRows(OverlayMode mode, ProjectionResult projection, bool ppRankingEnabled, BeatmapRunState runState)
+    private IReadOnlyList<OverlayRowViewModel> BuildRows(ProjectionResult projection, BeatmapRunState runState)
     {
         if (cache == null || !projection.ProjectedRank.HasValue)
         {
             return new List<OverlayRowViewModel>();
         }
 
-        var targetRows = Math.Max(0, config.VisiblePlayerCount);
+        var targetRows = config.BufferedPlayerCount;
         if (targetRows == 0)
         {
             return new List<OverlayRowViewModel>();
@@ -298,7 +300,7 @@ public sealed class OverlayStateMachine
             Rank = projectedRank,
             PlayerId = localPlayerId,
             PlayerName = PlayerLabel,
-            ValueText = FormatProjectedValue(projection, ppRankingEnabled, displayScore),
+            ValueText = FormatRowPp(cache, projection.RankingPp ?? projection.ProjectedPp, isLocalPlayer: true),
             Modifiers = BuildLocalRowModifiers(runState),
             Accuracy = projection.LiveAccuracy,
             Score = displayScore,
@@ -324,7 +326,7 @@ public sealed class OverlayStateMachine
             deduped.Add(row);
         }
 
-        deduped = FillMissingRanks(deduped, selectedRanks, projectedRank, projection, ppRankingEnabled, displayScore);
+        deduped = FillMissingRanks(deduped, selectedRanks, projectedRank, projection, displayScore);
 
         RememberResolvedOpponentRows(deduped);
 
@@ -342,67 +344,26 @@ public sealed class OverlayStateMachine
             Rank = displayRank,
             PlayerId = row.PlayerId,
             PlayerName = NormalizeDisplayName(row.PlayerName) ?? "Unknown Player",
-            ValueText = FormatValue(row),
+            ValueText = FormatRowPp(cache!, row.Pp, isLocalPlayer: false),
             Modifiers = row.Modifiers,
-            Accuracy = row.Accuracy,
+            Accuracy = cache!.DisplayAccuracy(row),
             Score = row.ModifiedScore > 0 ? row.ModifiedScore : null,
             IsLocalPlayer = false,
             IsProjected = false
         };
     }
 
-    private string FormatValue(BeatLeaderScoreRow row)
+    internal static string FormatRowPp(LeaderboardSessionCache cache, double? pp, bool isLocalPlayer)
     {
-        if (IsBeatLeaderUnrankedCache())
-        {
-            return row.ModifiedScore > 0
-                ? row.ModifiedScore.ToString("N0", CultureInfo.InvariantCulture)
-                : string.Empty;
-        }
-
-        if (cache?.SupportsPp == true)
-        {
-            return row.Pp.HasValue && row.Pp.Value > 0
-                ? row.Pp.Value.ToString("0.0", CultureInfo.InvariantCulture) + "pp"
-                : "--";
-        }
-
-        if (row.ModifiedScore > 0)
-        {
-            return row.ModifiedScore.ToString("N0", CultureInfo.InvariantCulture);
-        }
-
-        return "--";
-    }
-
-    private string FormatProjectedValue(ProjectionResult projection, bool ppRankingEnabled, int? displayScore)
-    {
-        if (IsBeatLeaderUnrankedCache())
-        {
-            return displayScore.HasValue && displayScore.Value > 0
-                ? displayScore.Value.ToString("N0", CultureInfo.InvariantCulture)
-                : string.Empty;
-        }
-
-        if (cache?.SupportsPp == true)
-        {
-            var effectivePp = projection.RankingPp ?? projection.ProjectedPp;
-            return effectivePp.HasValue && effectivePp.Value > 0
-                ? effectivePp.Value.ToString("0.0", CultureInfo.InvariantCulture) + "pp"
-                : "--";
-        }
-
-        if (displayScore.HasValue && displayScore.Value > 0)
-        {
-            return displayScore.Value.ToString("N0", CultureInfo.InvariantCulture);
-        }
-
-        return IsBeatLeaderUnrankedCache() ? string.Empty : "--";
+        if (IsBeatLeaderUnrankedCache(cache) || !cache.SupportsPp) return string.Empty;
+        return pp is double ppValue && (ppValue > 0d || (isLocalPlayer && ppValue == 0d))
+            ? ppValue.ToString("0.00", CultureInfo.InvariantCulture) + "pp"
+            : "--";
     }
 
     private int? ResolveDisplayedProjectedScore(ProjectionResult projection, BeatmapRunState runState)
     {
-        if (IsBeatLeaderUnrankedCache())
+        if (IsBeatLeaderUnrankedCache(cache))
         {
             return runState.CurrentModifiedScore > 0 ? runState.CurrentModifiedScore : null;
         }
@@ -410,7 +371,7 @@ public sealed class OverlayStateMachine
         return projection.ProjectedFinalScore;
     }
 
-    private bool IsBeatLeaderUnrankedCache()
+    private static bool IsBeatLeaderUnrankedCache(LeaderboardSessionCache? cache)
     {
         return cache != null
             && !cache.Ranked
@@ -430,64 +391,9 @@ public sealed class OverlayStateMachine
     private List<int> BuildRankSelection(int projectedRank, int targetRows)
     {
         var knownMaxRank = Math.Max(projectedRank, cache?.TotalScores ?? projectedRank);
-        var selected = new List<int> { projectedRank };
-        if (targetRows <= 1)
-        {
-            return selected;
-        }
-
-        var step = 1;
-        var useAbove = true;
-        while (selected.Count < targetRows)
-        {
-            if (useAbove)
-            {
-                var above = projectedRank - step;
-                if (above >= 1)
-                {
-                    selected.Add(above);
-                }
-                else
-                {
-                    var fallbackBelow = projectedRank + step;
-                    if (fallbackBelow <= knownMaxRank)
-                    {
-                        selected.Add(fallbackBelow);
-                    }
-                }
-                useAbove = false;
-            }
-            else
-            {
-                var below = projectedRank + step;
-                if (below <= knownMaxRank)
-                {
-                    selected.Add(below);
-                }
-                else
-                {
-                    var fallbackAbove = projectedRank - step;
-                    if (fallbackAbove >= 1)
-                    {
-                        selected.Add(fallbackAbove);
-                    }
-                }
-                useAbove = true;
-                step++;
-            }
-
-            if (selected.Count >= targetRows)
-            {
-                break;
-            }
-
-            if (step > 10000)
-            {
-                break;
-            }
-        }
-
-        return selected;
+        var count = Math.Min(knownMaxRank, targetRows);
+        var first = OverlayRowWindow.StartIndex(projectedRank - 1, knownMaxRank, count);
+        return Enumerable.Range(first + 1, count).ToList();
     }
 
     private static string? NormalizeDisplayName(string? candidate)
@@ -497,7 +403,7 @@ public sealed class OverlayStateMachine
             return string.Empty;
         }
 
-        var trimmed = candidate.Trim();
+        var trimmed = candidate!.Trim();
         var upper = trimmed.ToUpperInvariant();
         if (upper.IndexOf("NO NAME", StringComparison.Ordinal) >= 0
             || string.Equals(trimmed, "Unknown Player", StringComparison.OrdinalIgnoreCase)
@@ -585,7 +491,6 @@ public sealed class OverlayStateMachine
         IReadOnlyList<int> selectedRanks,
         int projectedRank,
         ProjectionResult projection,
-        bool ppRankingEnabled,
         int? displayScore)
     {
         var byRank = rows.ToDictionary(row => row.Rank, row => row);
@@ -603,7 +508,7 @@ public sealed class OverlayStateMachine
                     Rank = projectedRank,
                     PlayerId = localPlayerId,
                     PlayerName = PlayerLabel,
-                    ValueText = FormatProjectedValue(projection, ppRankingEnabled, displayScore),
+                    ValueText = FormatRowPp(cache!, projection.RankingPp ?? projection.ProjectedPp, isLocalPlayer: true),
                     Accuracy = projection.LiveAccuracy,
                     Score = displayScore,
                     IsLocalPlayer = true,

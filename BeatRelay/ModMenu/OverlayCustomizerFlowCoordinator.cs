@@ -14,7 +14,6 @@ internal sealed class OverlayCustomizerFlowCoordinator : FlowCoordinator
     private OverlayCustomizerCenterViewController? centerViewController;
     private OverlayCustomizerRightViewController? rightViewController;
     private OverlaySampleLevelSelectionFlowCoordinator? sampleLevelSelectionFlowCoordinator;
-    private bool refreshPreviewAfterSampleSelection;
 
     public event Action? DidClose;
 
@@ -54,11 +53,21 @@ internal sealed class OverlayCustomizerFlowCoordinator : FlowCoordinator
             rightViewController.DidRequestMapSelection += PresentSampleLevelSelection;
         }
 
+        if (firstActivation || addedToHierarchy)
+        {
+            previewContext.ResetLayout();
+        }
+
         plugin.RuntimeCoordinator?.SetCustomizationPreviewVisible(true, previewContext.BuildViewModel());
     }
 
     protected override void DidDeactivate(bool removedFromHierarchy, bool screenSystemDisabling)
     {
+        if (removedFromHierarchy || screenSystemDisabling)
+        {
+            rightViewController?.CancelPendingAccuracyRefresh();
+        }
+
         if (removedFromHierarchy && !screenSystemDisabling)
         {
             plugin?.RuntimeCoordinator?.SetCustomizationPreviewVisible(false);
@@ -73,6 +82,8 @@ internal sealed class OverlayCustomizerFlowCoordinator : FlowCoordinator
 
     protected override void BackButtonWasPressed(ViewController topViewController)
     {
+        leftViewController?.ClosePositionPreview();
+        rightViewController?.CancelPendingAccuracyRefresh();
         plugin?.RuntimeCoordinator?.SetCustomizationPreviewVisible(false);
         DidClose?.Invoke();
         try
@@ -87,6 +98,7 @@ internal sealed class OverlayCustomizerFlowCoordinator : FlowCoordinator
 
     private void PresentSampleLevelSelection()
     {
+        leftViewController?.ClosePositionPreview();
         if (previewContext == null)
         {
             return;
@@ -104,7 +116,6 @@ internal sealed class OverlayCustomizerFlowCoordinator : FlowCoordinator
             sampleLevelSelectionFlowCoordinator = BeatSaberUI.CreateFlowCoordinator<OverlaySampleLevelSelectionFlowCoordinator>();
             sampleLevelSelectionFlowCoordinator.DidSelectPreviewLevelEvent += HandlePreviewLevelSelected;
             sampleLevelSelectionFlowCoordinator.DidFinishEvent += HandlePreviewLevelSelectionFinished;
-            refreshPreviewAfterSampleSelection = false;
             rightViewController?.SetMapSelectorActive(true);
             plugin?.RuntimeCoordinator?.SetCustomizationPreviewWorldVisible(false);
 
@@ -134,7 +145,9 @@ internal sealed class OverlayCustomizerFlowCoordinator : FlowCoordinator
         }
 
         previewContext.SelectMap(level, key);
-        refreshPreviewAfterSampleSelection = true;
+        // Start the request while the picker is still dismissing. The world
+        // preview stays suppressed until CleanupSampleLevelSelection.
+        previewContext.RefreshPreview();
         DismissFlowCoordinator(sampleLevelSelectionFlowCoordinator, finishedCallback: CleanupSampleLevelSelection);
     }
 
@@ -158,24 +171,7 @@ internal sealed class OverlayCustomizerFlowCoordinator : FlowCoordinator
         sampleLevelSelectionFlowCoordinator = null;
         rightViewController?.SetMapSelectorActive(false);
         plugin?.RuntimeCoordinator?.SetCustomizationPreviewWorldVisible(true);
-        if (previewContext != null)
-        {
-            if (refreshPreviewAfterSampleSelection)
-            {
-                previewContext.RefreshPreview();
-            }
-            else
-            {
-                previewContext.UpdatePreview();
-            }
-
-            if (plugin != null)
-            {
-                rightViewController?.Initialize(plugin, previewContext);
-            }
-        }
-
-        refreshPreviewAfterSampleSelection = false;
+        previewContext?.UpdatePreview();
     }
 }
 #endif

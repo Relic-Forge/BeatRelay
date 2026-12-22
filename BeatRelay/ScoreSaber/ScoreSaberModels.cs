@@ -2,10 +2,20 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using Newtonsoft.Json.Linq;
 using Newtonsoft.Json;
 using BeatRelay.BeatLeader;
 
 namespace BeatRelay.ScoreSaber;
+
+public sealed class ScoreSaberRealmListItemDto
+{
+    [JsonProperty("id")]
+    public int Id { get; set; }
+
+    [JsonProperty("name")]
+    public string? Name { get; set; }
+}
 
 public sealed class ScoreSaberLeaderboardResponse
 {
@@ -92,6 +102,31 @@ public sealed class ScoreSaberRealmDto
 
     [JsonProperty("stars")]
     public double? Stars { get; set; }
+
+    [JsonProperty("modifierValues")]
+    public string? ModifierValues { get; set; }
+
+    internal IReadOnlyDictionary<string, double>? ResolveModifierValues()
+    {
+        if (string.IsNullOrWhiteSpace(ModifierValues))
+        {
+            return null;
+        }
+
+        try
+        {
+            var values = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in JArray.Parse(ModifierValues!))
+                if (item is JArray pair && pair.Count == 2 && pair[0].Type == JTokenType.String &&
+                    pair[1].Type is JTokenType.Float or JTokenType.Integer)
+                    values[pair[0].ToString()] = (double)pair[1];
+            return values;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 }
 
 public sealed class ScoreSaberMetadataDto
@@ -159,7 +194,7 @@ public sealed class ScoreSaberScoreDto
             return string.Empty;
         }
 
-        var trimmed = avatarUrl.Trim();
+        var trimmed = avatarUrl!.Trim();
         if (trimmed.StartsWith("//", StringComparison.Ordinal))
         {
             return "https:" + trimmed;
@@ -218,7 +253,7 @@ internal static class ScoreSaberScoreDtoFormatter
             return string.Empty;
         }
 
-        var trimmed = avatarUrl.Trim();
+        var trimmed = avatarUrl!.Trim();
         if (trimmed.StartsWith("//", StringComparison.Ordinal))
         {
             return "https:" + trimmed;
@@ -273,7 +308,8 @@ public static class ScoreSaberResponseMapper
                 PositiveModifiers = leaderboard.Realm?.PositiveModifiers == true,
                 LeaderboardStatus = string.IsNullOrWhiteSpace(status) ? null : status,
                 RealmId = leaderboard.Realm?.RealmId,
-                RealmName = leaderboard.Realm?.RealmName
+                RealmName = leaderboard.Realm?.RealmName,
+                ScoreSaberModifierValues = leaderboard.Realm?.ResolveModifierValues()
             },
             Data = data.ConvertAll(score => score.ToBeatLeaderScoreDto())
         };
@@ -295,6 +331,6 @@ public static class ScoreSaberResponseMapper
         return candidate.Rank > 0 && scores.Any(score =>
             score.Rank == candidate.Rank
             && !string.IsNullOrWhiteSpace(score.Player?.Id)
-            && string.Equals(score.Player.Id, candidatePlayerId, StringComparison.OrdinalIgnoreCase));
+            && string.Equals(score.Player?.Id, candidatePlayerId, StringComparison.OrdinalIgnoreCase));
     }
 }

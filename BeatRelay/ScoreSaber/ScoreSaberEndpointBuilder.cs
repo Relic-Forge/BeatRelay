@@ -17,10 +17,12 @@ public sealed class ScoreSaberEndpointBuilder
 
     public string ApiBase { get; }
 
+    public Uri BuildRealmsUri() => new($"{ApiBase}/api/v2/realms");
+
     public Uri BuildLeaderboardInfoUri(string hash, string difficulty, string mode, int? realmId = null)
     {
         var path = $"/api/v2/leaderboards/hash/{Escape(NormalizeHash(hash))}/{Escape(ToScoreSaberMode(mode))}/{ToScoreSaberDifficulty(difficulty)}";
-        return new Uri($"{ApiBase}{path}{BuildRealmQuery(realmId)}");
+        return new Uri($"{ApiBase}{path}{BuildRealmQuery(realmId, '?')}");
     }
 
     public Uri BuildLeaderboardScoresUri(
@@ -49,7 +51,7 @@ public sealed class ScoreSaberEndpointBuilder
             query += "&includePlayerScore=true";
         }
 
-        return new Uri($"{ApiBase}{path}?{query}");
+        return new Uri($"{ApiBase}{path}?{query}{BuildRealmQuery(realmId, '&')}");
     }
 
     public Uri BuildPlayerScoresUri(string playerId, string leaderboardId, int limit = 1, int? realmId = null)
@@ -60,7 +62,7 @@ public sealed class ScoreSaberEndpointBuilder
         }
 
         var query = $"leaderboardId={Escape(leaderboardId)}&limit={Math.Max(1, limit).ToString(CultureInfo.InvariantCulture)}&page=1&sort=top";
-        return new Uri($"{ApiBase}/api/v2/players/{Escape(playerId)}/scores?{query}");
+        return new Uri($"{ApiBase}/api/v2/players/{Escape(playerId)}/scores?{query}{BuildRealmQuery(realmId, '&')}");
     }
 
     public static int ToScoreSaberDifficulty(string difficulty)
@@ -114,10 +116,10 @@ public sealed class ScoreSaberEndpointBuilder
         return hash.Trim().ToLowerInvariant();
     }
 
-    private static string BuildRealmQuery(int? realmId)
+    private static string BuildRealmQuery(int? realmId, char separator)
     {
         return realmId.HasValue
-            ? "?realmId=" + realmId.Value.ToString(CultureInfo.InvariantCulture)
+            ? $"{separator}realmId={realmId.Value.ToString(CultureInfo.InvariantCulture)}"
             : string.Empty;
     }
 

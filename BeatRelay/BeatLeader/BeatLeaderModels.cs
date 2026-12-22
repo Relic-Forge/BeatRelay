@@ -77,11 +77,19 @@ public sealed class LeaderboardContainer
 
     public bool UsesScoreSaberPpCurve { get; set; }
 
+    [JsonIgnore]
+    public IReadOnlyDictionary<string,double>? ScoreSaberModifierValues { get; set; }
     public bool PositiveModifiers { get; set; }
 
     public string? LeaderboardStatus { get; set; }
 
     public int? RealmId { get; set; }
+
+    // Assigned locally only after validating the shared ScoreSaber board.
+    [JsonIgnore]
+    internal int? SharedForRealmId { get; set; }
+
+    public bool MatchesRequestedRealm(int? requested) => (SharedForRealmId ?? RealmId) == requested;
 
     public string? RealmName { get; set; }
 
@@ -369,7 +377,7 @@ public sealed class BeatLeaderScoreDto
             Pp = Pp,
             Modifiers = Modifiers ?? string.Empty,
             PlayerId = Player?.Id ?? string.Empty,
-            PlayerName = string.IsNullOrWhiteSpace(playerName) ? "Unknown Player" : playerName.Trim(),
+            PlayerName = string.IsNullOrWhiteSpace(playerName) ? "Unknown Player" : playerName!.Trim(),
             AvatarUrl = NormalizeAvatarUrl(avatarUrl)
         };
     }
@@ -381,7 +389,7 @@ public sealed class BeatLeaderScoreDto
             return string.Empty;
         }
 
-        var trimmed = avatarUrl.Trim();
+        var trimmed = avatarUrl!.Trim();
         if (trimmed.StartsWith("//", StringComparison.Ordinal))
         {
             return "https:" + trimmed;
@@ -861,7 +869,7 @@ public sealed class BeatLeaderMapDifficultyDto
         }
 
         var text = (string?)value;
-        return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+        return string.IsNullOrWhiteSpace(text) ? null : text!.Trim();
     }
 
     private static double? TryGetDouble(JToken element, string propertyName)

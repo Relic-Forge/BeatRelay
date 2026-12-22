@@ -41,23 +41,41 @@ public sealed class OverlayConfig
 
     public double UpdateIntervalSeconds { get; set; } = 1.0;
 
-    public bool DynamicPpScore { get; set; } = true;
+    public const string AutomaticMode = "Automatic";
+    public const string CompactMode = "Always compact";
+    public const string ExpandedMode = "Always expanded";
+    public string DisplayMode { get; set; } = AutomaticMode;
 
-    public bool AlwaysExpand { get; set; }
+    // Keep old user files readable without letting a saved false override compact mode.
+    public bool AlwaysExpand
+    {
+        get => DisplayMode == ExpandedMode;
+        set
+        {
+            if (value) DisplayMode = ExpandedMode;
+            else if (AlwaysExpand) DisplayMode = AutomaticMode;
+        }
+    }
+
+    [JsonIgnore]
+    public bool AlwaysCompact => DisplayMode == CompactMode;
 
     public double ExpandOnBreakSeconds { get; set; } = 3.5;
 
     public int VisiblePlayerCount { get; set; } = 2;
 
+    public int ExpandedVisiblePlayerCount { get; set; } = 4;
+
+    [JsonIgnore]
+    public int BufferedPlayerCount => Math.Max(VisiblePlayerCount, ExpandedVisiblePlayerCount);
+
     public string LeaderboardSource { get; set; } = "BeatLeader";
 
+    public int ScoreSaberRealmId { get; set; } = 1;
+
+    [JsonIgnore]
     public bool PreviewExpanded { get; set; }
 
-    public bool ShowBigRank { get; set; }
-
-    public double BigRankScale { get; set; } = 1.25;
-
-    public double PlayerRowScale { get; set; } = 1.0;
 
     public double BackgroundOpacity { get; set; }
 
@@ -73,11 +91,6 @@ public sealed class OverlayConfig
 
     public bool ShowScore { get; set; }
 
-    public bool CollapsedShowBigRank { get; set; }
-
-    public double CollapsedBigRankScale { get; set; } = 1.25;
-
-    public double CollapsedPlayerRowScale { get; set; } = 1.0;
 
     public double CollapsedBackgroundOpacity { get; set; }
 
@@ -85,7 +98,7 @@ public sealed class OverlayConfig
 
     public bool CollapsedShowPp { get; set; } = true;
 
-    public bool CollapsedShowModifiers { get; set; }
+    public bool CollapsedShowModifiers { get; set; } = true;
 
     public bool CollapsedShowNames { get; set; } = true;
 
@@ -93,11 +106,6 @@ public sealed class OverlayConfig
 
     public bool CollapsedShowScore { get; set; }
 
-    public bool ExpandedShowBigRank { get; set; }
-
-    public double ExpandedBigRankScale { get; set; } = 1.25;
-
-    public double ExpandedPlayerRowScale { get; set; } = 1.0;
 
     public double ExpandedBackgroundOpacity { get; set; }
 
@@ -165,9 +173,6 @@ public sealed class OverlayConfig
         if (migrateLegacyScaleValues)
         {
             InGameOverlayScale *= 0.5;
-            PlayerRowScale *= 0.5;
-            CollapsedPlayerRowScale *= 0.5;
-            ExpandedPlayerRowScale *= 0.5;
         }
 
         UpdateIntervalSeconds = Clamp(UpdateIntervalSeconds, 0.25, 3.0, 1.0);
@@ -176,78 +181,20 @@ public sealed class OverlayConfig
         InGameOverlayScale = Clamp(InGameOverlayScale, 0.5, 2.0, 1.0);
         DesktopOverlayScale = Clamp(DesktopOverlayScale, 0.5, 2.0, 1.0);
         VisiblePlayerCount = ClampInt(VisiblePlayerCount, 0, MaxVisiblePlayerCount, 4);
+        ExpandedVisiblePlayerCount = ClampInt(ExpandedVisiblePlayerCount, 0, MaxVisiblePlayerCount, 4);
+        if (DisplayMode != CompactMode && DisplayMode != ExpandedMode) DisplayMode = AutomaticMode;
         LeaderboardSource = NormalizeLeaderboardSource(LeaderboardSource);
-        BigRankScale = Clamp(BigRankScale, 0.5, 2.0, 1.0);
-        PlayerRowScale = Clamp(PlayerRowScale, 0.5, 2.0, 1.0);
+        if (ScoreSaberRealmId <= 0) ScoreSaberRealmId = 1;
         BackgroundOpacity = Clamp(BackgroundOpacity, 0.0, 100.0, 88.0);
-        CollapsedBigRankScale = Clamp(CollapsedBigRankScale, 0.5, 2.0, 1.0);
-        CollapsedPlayerRowScale = Clamp(CollapsedPlayerRowScale, 0.5, 2.0, 1.0);
         CollapsedBackgroundOpacity = Clamp(CollapsedBackgroundOpacity, 0.0, 100.0, 88.0);
-        ExpandedBigRankScale = Clamp(ExpandedBigRankScale, 0.5, 2.0, 1.0);
-        ExpandedPlayerRowScale = Clamp(ExpandedPlayerRowScale, 0.5, 2.0, 1.0);
         ExpandedBackgroundOpacity = Clamp(ExpandedBackgroundOpacity, 0.0, 100.0, 88.0);
         PositionPreset = NormalizePositionPreset(PositionPreset);
         ScaleSemanticsVersion = CurrentScaleSemanticsVersion;
-        if (DynamicPpScore && CountAvailableShowPpOptions() == 0)
-        {
-            DynamicPpScore = false;
-        }
-
         EnableDesktopOverlay = EnableDesktopOverlay;
         Enabled = Enabled;
     }
 
-    public bool GetShowBigRank(bool expanded) => expanded ? ExpandedShowBigRank : CollapsedShowBigRank;
-
-    public void SetShowBigRank(bool expanded, bool value)
-    {
-        if (expanded)
-        {
-            ExpandedShowBigRank = value;
-        }
-        else
-        {
-            CollapsedShowBigRank = value;
-        }
-
-        ShowBigRank = value;
-    }
-
-    public double GetBigRankScale(bool expanded) => expanded ? ExpandedBigRankScale : CollapsedBigRankScale;
-
-    public void SetBigRankScale(bool expanded, double value)
-    {
-        if (expanded)
-        {
-            ExpandedBigRankScale = value;
-        }
-        else
-        {
-            CollapsedBigRankScale = value;
-        }
-
-        BigRankScale = value;
-    }
-
-    public double GetPlayerRowScale(bool expanded) => expanded ? ExpandedPlayerRowScale : CollapsedPlayerRowScale;
-
-    public double GetEffectivePlayerRowScale(bool expanded) => GetPlayerRowScale(expanded) * 1.8;
-
     public double GetEffectiveInGameOverlayScale() => InGameOverlayScale * 2.0;
-
-    public void SetPlayerRowScale(bool expanded, double value)
-    {
-        if (expanded)
-        {
-            ExpandedPlayerRowScale = value;
-        }
-        else
-        {
-            CollapsedPlayerRowScale = value;
-        }
-
-        PlayerRowScale = value;
-    }
 
     public double GetBackgroundOpacity(bool expanded) => expanded ? ExpandedBackgroundOpacity : CollapsedBackgroundOpacity;
 
@@ -282,17 +229,6 @@ public sealed class OverlayConfig
     }
 
     public bool GetShowPp(bool expanded) => expanded ? ExpandedShowPp : CollapsedShowPp;
-
-    public int CountAvailableShowPpOptions()
-    {
-        var count = ExpandedShowPp ? 1 : 0;
-        if (!AlwaysExpand && CollapsedShowPp)
-        {
-            count++;
-        }
-
-        return count;
-    }
 
     public void SetShowPp(bool expanded, bool value)
     {
@@ -404,6 +340,11 @@ public sealed class OverlayConfig
             LeaderboardSource = NormalizeLeaderboardSource(leaderboardSource);
         }
 
+        // Fold the active legacy layout into the one world-space size slider once.
+        var sizeKey = AlwaysExpand ? "ExpandedPlayerRowScale" : "CollapsedPlayerRowScale";
+        if (TryReadDouble(sizeKey, out var factor) && factor > 0)
+            InGameOverlayScale *= Clamp(factor, 0.5, 2.0, 1.0);
+
         ExtensionData.Clear();
     }
 
@@ -459,7 +400,7 @@ public sealed class OverlayConfig
             return DefaultPositionPreset;
         }
 
-        var normalized = preset.Trim();
+        var normalized = preset!.Trim();
         if (normalized.Equals("UpperRight", StringComparison.OrdinalIgnoreCase))
         {
             return DefaultPositionPreset;
@@ -485,7 +426,7 @@ public sealed class OverlayConfig
             return "BeatLeader";
         }
 
-        return source.Trim().Equals("ScoreSaber", StringComparison.OrdinalIgnoreCase)
+        return source!.Trim().Equals("ScoreSaber", StringComparison.OrdinalIgnoreCase)
             ? "ScoreSaber"
             : "BeatLeader";
     }

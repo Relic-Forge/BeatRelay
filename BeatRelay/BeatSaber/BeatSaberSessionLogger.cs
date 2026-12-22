@@ -31,7 +31,6 @@ public sealed class BeatSaberSessionLogger
         {
             "StandardLevelScenesTransitionSetupDataSO",
             "MissionLevelScenesTransitionSetupDataSO",
-            "TutorialScenesTransitionSetupDataSO",
             "MultiplayerLevelScenesTransitionSetupDataSO"
         };
 
@@ -42,9 +41,10 @@ public sealed class BeatSaberSessionLogger
         }
 
         var patchedGameplay = TryPatchGameplayHooks();
-        logger.Info(
-            "session_hooks_install",
-            $"standardLevel={patchedSession}; gameplay={patchedGameplay}");
+        if (!patchedSession || !patchedGameplay)
+            logger.Warn("session_hooks_incomplete", $"Some gameplay hooks could not be installed. Scene hooks={patchedSession}; gameplay hooks={patchedGameplay}.");
+        else
+            logger.Info("session_hooks_install", "Installed scene and gameplay hooks.");
     }
 
     public void Uninstall()
@@ -120,24 +120,66 @@ public sealed class BeatSaberSessionLogger
         return methods.Count > 0;
     }
 
+    // Postfixes run inside the game's own methods. An exception escaping one would abort the
+    // game's code (e.g. GamePause.Pause runs before the pause menu is shown), so each hook
+    // swallows and reports its own failures.
     private static void OnScoreControllerLateUpdatePostfix(object __instance)
     {
-        Plugin.Instance?.RuntimeCoordinator?.RecordScoreControllerUpdate(__instance);
+        try
+        {
+            Plugin.Instance?.RuntimeCoordinator?.RecordScoreControllerUpdate(__instance);
+        }
+        catch (Exception ex)
+        {
+            ReportHookFailure("score_controller_update", ex);
+        }
     }
 
     private static void OnPausePostfix()
     {
-        Plugin.Instance?.RuntimeCoordinator?.SetPaused(true);
+        try
+        {
+            Plugin.Instance?.RuntimeCoordinator?.SetPaused(true);
+        }
+        catch (Exception ex)
+        {
+            ReportHookFailure("pause", ex);
+        }
     }
 
     private static void OnResumePostfix()
     {
-        Plugin.Instance?.RuntimeCoordinator?.SetPaused(false);
+        try
+        {
+            Plugin.Instance?.RuntimeCoordinator?.SetPaused(false);
+        }
+        catch (Exception ex)
+        {
+            ReportHookFailure("resume", ex);
+        }
     }
 
     private static void OnScoreControllerDestroyedPostfix()
     {
-        Plugin.Instance?.RuntimeCoordinator?.HandleGameplayExit("score_controller_destroyed");
+        try
+        {
+            Plugin.Instance?.RuntimeCoordinator?.HandleGameplayExit("score_controller_destroyed");
+        }
+        catch (Exception ex)
+        {
+            ReportHookFailure("score_controller_destroyed", ex);
+        }
+    }
+
+    private static readonly HashSet<string> ReportedHookFailures = new(StringComparer.Ordinal);
+
+    private static void ReportHookFailure(string hookName, Exception ex)
+    {
+        // LateUpdate fires every frame, so report each hook's failure once per game launch.
+        if (ReportedHookFailures.Add(hookName))
+        {
+            Plugin.Instance?.SessionLogger?.logger.Error($"hook_{hookName}_failed", ex.ToString());
+        }
     }
 
     private void LogLevelInit(object setup)
@@ -145,7 +187,6 @@ public sealed class BeatSaberSessionLogger
         try
         {
             var metadata = ExtractMetadata(setup);
-            logger.Info("song_session_detected", metadata.ToLogMessage());
             Plugin.Instance?.RuntimeCoordinator?.StartDetectedSong(metadata.ToBeatmapSessionInfo());
         }
         catch (Exception ex)
@@ -182,20 +223,18 @@ public sealed class BeatSaberSessionLogger
         var replayContexts = BuildReplayContextCandidates(setup, gameplaySetupData);
         var replayScoreId = TryResolveReplayScoreId(replayContexts);
         var isReplayMode = IsReplaySetup(setup, gameplaySetupData, replayContexts)
-            || replayScoreId.GetValueOrDefault() > 0;
+            || replayScoreId.GetValueOrDefault() > 0
+            || IsScoreSaberReplaySetup(setup);
 
         return new BeatSaberSessionMetadata
         {
-            SetupType = setup.GetType().FullName ?? setup.GetType().Name,
             Hash = ExtractHash(levelId, beatmapLevel),
             Difficulty = ReadSimpleValue(beatmapKey, "difficulty", "_difficulty"),
             Mode = ReadString(characteristic, "serializedName", "_serializedName")
                 ?? ReadString(characteristic, "compoundIdPartName", "_compoundIdPartName")
                 ?? string.Empty,
             SongTitle = ReadString(beatmapLevel, "songName", "_songName") ?? string.Empty,
-            SongAuthor = ReadString(beatmapLevel, "songAuthorName", "_songAuthorName") ?? string.Empty,
             Mapper = ReadString(beatmapLevel, "levelAuthorName", "_levelAuthorName") ?? string.Empty,
-            LevelId = levelId,
             ActiveModifiers = ReadGameplayModifiers(gameplayModifiers),
             NoteTimes = noteTimes,
             RuntimeBeatmapData = beatmapData,
@@ -206,6 +245,19 @@ public sealed class BeatSaberSessionLogger
             HudSuppressedByGame = IsNoTextsAndHudsSettingEnabled(playerSpecificSettings) || IsNoTextsAndHudsSettingEnabled(gameplayModifiers),
             ReplayScoreId = replayScoreId
         };
+    }
+
+    private static bool IsScoreSaberReplaySetup(object setup)
+    {
+        // ScoreSaber launches replays with gameMode "Replay"; that can't be left over from an
+        // earlier run. Its playback flag is only a fallback for when gameMode can't be read.
+        var gameMode = ReadString(setup, "gameMode", "_gameMode");
+        if (gameMode != null)
+        {
+            return string.Equals(gameMode, ExternalReplayState.ScoreSaberReplayGameMode, StringComparison.Ordinal);
+        }
+
+        return ExternalReplayState.IsScoreSaberPlaybackEnabled();
     }
 
     private static bool IsReplaySetup(object setup, object? gameplaySetupData, IReadOnlyList<object> replayContexts)
@@ -662,7 +714,7 @@ public sealed class BeatSaberSessionLogger
         var explicitHash = ReadString(beatmapLevel, "hash", "_hash", "levelHash", "_levelHash");
         if (!string.IsNullOrWhiteSpace(explicitHash))
         {
-            return explicitHash.Trim().ToLowerInvariant();
+            return explicitHash!.Trim().ToLowerInvariant();
         }
 
         var normalizedLevelId = levelId?.Trim() ?? string.Empty;
@@ -677,9 +729,9 @@ public sealed class BeatSaberSessionLogger
         }
 
         const string CustomPrefix = "custom_level_";
-        return levelId.StartsWith(CustomPrefix, StringComparison.OrdinalIgnoreCase)
-            ? levelId.Substring(CustomPrefix.Length).ToLowerInvariant()
-            : levelId.Trim().ToLowerInvariant();
+        return normalizedLevelId.StartsWith(CustomPrefix, StringComparison.OrdinalIgnoreCase)
+            ? normalizedLevelId.Substring(CustomPrefix.Length).ToLowerInvariant()
+            : normalizedLevelId.Trim().ToLowerInvariant();
     }
 
     private static IReadOnlyList<string> ReadGameplayModifiers(object? gameplayModifiers)
@@ -843,14 +895,11 @@ public sealed class BeatSaberSessionLogger
 
     private sealed class BeatSaberSessionMetadata
     {
-        public string SetupType { get; set; } = string.Empty;
         public string Hash { get; set; } = string.Empty;
         public string Difficulty { get; set; } = string.Empty;
         public string Mode { get; set; } = string.Empty;
         public string SongTitle { get; set; } = string.Empty;
-        public string SongAuthor { get; set; } = string.Empty;
         public string Mapper { get; set; } = string.Empty;
-        public string LevelId { get; set; } = string.Empty;
         public IReadOnlyList<string> ActiveModifiers { get; set; } = Array.Empty<string>();
         public IReadOnlyList<double> NoteTimes { get; set; } = Array.Empty<double>();
         public object? RuntimeBeatmapData { get; set; }
@@ -860,30 +909,6 @@ public sealed class BeatSaberSessionLogger
         public bool IsPracticeMode { get; set; }
         public bool HudSuppressedByGame { get; set; }
         public long? ReplayScoreId { get; set; }
-
-        public string ToLogMessage()
-        {
-            var values = new Dictionary<string, string>
-            {
-                ["setupType"] = SetupType,
-                ["hash"] = Hash,
-                ["difficulty"] = Difficulty,
-                ["mode"] = Mode,
-                ["title"] = SongTitle,
-                ["songAuthor"] = SongAuthor,
-                ["mapper"] = Mapper,
-                ["levelId"] = LevelId,
-                ["mods"] = ActiveModifiers.Count == 0 ? "(none)" : string.Join(",", ActiveModifiers),
-                ["noteTimes"] = NoteTimes.Count.ToString(),
-                ["bpm"] = BeatsPerMinute?.ToString("0.###") ?? string.Empty,
-                ["isReplay"] = IsReplayMode.ToString(),
-                ["isPractice"] = IsPracticeMode.ToString(),
-                ["hudSuppressed"] = HudSuppressedByGame.ToString(),
-                ["replayScoreId"] = ReplayScoreId?.ToString() ?? string.Empty
-            };
-
-            return string.Join("; ", values.Select(pair => $"{pair.Key}={ValueOrUnknown(pair.Value)}"));
-        }
 
         public Sessions.BeatmapSessionInfo ToBeatmapSessionInfo()
         {
@@ -906,10 +931,6 @@ public sealed class BeatSaberSessionLogger
             };
         }
 
-        private static string ValueOrUnknown(string value)
-        {
-            return string.IsNullOrWhiteSpace(value) ? "(unknown)" : value;
-        }
     }
 }
 #endif

@@ -12,6 +12,35 @@ using System.Net.Http;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
+var capturedEvents = new DiagnosticTestLogger();
+var normalLog = new ConfigurableOverlayLogger(capturedEvents, false);
+var diagnosticEvents = new[] { "runtime_session_start_result", "runtime_session_skipped", "runtime_memory", "scoresaber_request",
+    "runtime_overlay_snapshot", "session_page_fetched", "session_scan_page_fetched" };
+foreach (var name in diagnosticEvents)
+    normalLog.Info(name, "");
+normalLog.Info("plugin_startup", "");
+normalLog.Warn("request_failed", "");
+normalLog.Error("plugin_start_failed", "");
+Assert(capturedEvents.Events.SequenceEqual(new[] { "plugin_startup", "request_failed", "plugin_start_failed" }),
+    "Normal logs must report startup and failures with routine diagnostics disabled.");
+capturedEvents.Events.Clear();
+var diagnosticLog = new ConfigurableOverlayLogger(capturedEvents, true);
+foreach (var name in diagnosticEvents)
+    diagnosticLog.Info(name, "");
+Assert(capturedEvents.Events.SequenceEqual(diagnosticEvents), "Opt-in diagnostics must reach the underlying logger.");
+await RankJumpTests.RunAsync();
+await ModifierTests.RunAsync();
+await RunReleaseCheckTestAsync();
+foreach (var bl in new[] { false, true })
+foreach (var ss in new[] { false, true })
+{
+    var notice = BeatRelay.ModMenu.LeaderboardNotice.Message(bl, ss);
+    Assert((notice == null) == (bl && ss), "The header notice should only appear for missing providers.");
+    Assert((notice?.Contains("BeatLeader") ?? false) == !bl && (notice?.Contains("ScoreSaber") ?? false) == !ss,
+        "Only name providers that need installation or activation.");
+}
+GameplayEntranceTests.Run();
+RunLeaderboardStyleTest();
 RunPluginStartupSmokeTest();
 RunOverlayConfigDefaultsTest();
 RunEndpointBuilderTest();
@@ -19,7 +48,10 @@ RunScoreSaberEndpointBuilderTest();
 await RunApiClientParsingTestAsync();
 RunBeatLeaderNestedSongResponseTest();
 await RunScoreSaberApiClientSmartRequestTestAsync();
+await RunScoreSaberRequestCacheTestAsync();
+await RunSharedScoreSaberBoardTestAsync();
 RunLeaderboardCacheAndProjectionTest();
+RunMissingMaxScoreTest();
 RunBeatLeaderUnrankedClassicScoreWithoutScoreModifiersTest();
 RunBeatLeaderUnrankedClassicScoreWithNonScoringModifiersTest();
 RunBeatLeaderUnrankedClassicScoreWithNoFailBeforeFailTest();
@@ -33,9 +65,14 @@ RunUnrankedLeaderboardHidesPpEvenWhenApiClaimsSupport();
 RunConfidenceGateTest();
 RunRankSmootherTest();
 RunOverlayExpansionTransitionTest();
+RunPreviewRatingRetentionTest();
+RunAnchoredLayoutTest();
+RunPositionPreviewTest();
+RunPreviewControlsTest();
+RunCounterPreviewLayoutTest();
+await RunReplayCurveRequirementTestAsync();
 RunOverlayStateMachineTest();
 RunFixedPlayerLabelLifecycleTest();
-RunReplayAlwaysExpandOverrideTest();
 RunOverlayBreakExpansionRulesTest();
 RunOverlayTimelineOnlyBreakBehaviorTest();
 RunOverlayRememberedOpponentRowsTest();
@@ -51,8 +88,10 @@ RunKnownRankSegmentProjectionTest();
 RunBeatLeaderModifierPolicyTest();
 RunScoreSaberModifierPolicyTest();
 RunScoreSaberPpCurveTest();
+await RunCurveCacheTestAsync();
 RunScoreSaberRankingModeTest();
 RunScoreSaberFailedNoFailUsesEffectiveAccuracyTest();
+RunScoreSaberNegativeModifierRankDoesNotDriftTest();
 RunScoreSaberAccuracyDoesNotFetchOutsideVisibleWindowTest();
 await RunScoreSaberPlayerBestSeedsLocalPageTestAsync();
 RunLeaderboardContainerModifierValuesTest();
@@ -70,6 +109,128 @@ RunProjectionUsesBroadScannedSegmentsTest();
 await RunRateLimiterTestAsync();
 
 Console.WriteLine("Core smoke tests passed.");
+
+static async Task RunReleaseCheckTestAsync()
+{
+    const string prefix = "https://github.com/Relic-Forge/BeatRelay/releases/tag/";
+    foreach (var (target, expected) in new (string, string?)[]
+    {
+        (prefix + "v1.0.0", "1.0.0"),
+        (prefix + "0.10.0", "0.10.0"),
+        ("/Relic-Forge/BeatRelay/releases/tag/v0.1.10", "0.1.10"),
+        (prefix + "v0.1.1", null),
+        (prefix + "v0.1.0", null),
+        (prefix + "v0.2.0-beta", null),
+        (prefix + "latest", null),
+        ("https://example.com/releases/tag/v1.0.0", null)
+    })
+    {
+        var handler = new FakeHttpMessageHandler(request =>
+        {
+            Assert(request.Method == HttpMethod.Head && request.RequestUri?.AbsoluteUri == BeatRelay.ModMenu.ReleaseCheck.LatestUrl,
+                "Release check must request only the GitHub redirect.");
+            return new HttpResponseMessage(HttpStatusCode.Found)
+                { Headers = { Location = new Uri(target, UriKind.RelativeOrAbsolute) } };
+        });
+        using var client = new HttpClient(handler);
+        var check = new BeatRelay.ModMenu.ReleaseCheck(client, "0.1.1");
+        Assert(await check.GetUpdateAsync() == expected, $"Unexpected release notice for {target}.");
+        Assert(await check.GetUpdateAsync() == expected && handler.RequestCount == 1, "Menu reopened a release request.");
+    }
+
+    foreach (var (installed, tag, expected) in new (string, string, string?)[]
+    {
+        ("1.0.0-rc.1", "v1.0.0", "1.0.0"),
+        ("1.0.0-rc.1", "1.0.0", "1.0.0"),
+        ("1.0.0-rc.1", "v0.1.1", null),
+        ("1.0.0-rc.1", "v1.0.0-rc.2", null),
+        ("1.0.0-rc.1", "v1.0.1", "1.0.1"),
+        ("1.0.0-rc.9", "v1.0.0", "1.0.0"),
+        ("1.0.0-rc.9", "1.0.0", "1.0.0"),
+        ("1.0.0-rc.9", "v0.1.1", null),
+        ("1.0.0", "v1.0.0", null)
+    })
+    {
+        using var client = new HttpClient(new FakeHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = new Uri(prefix + tag) } }));
+        Assert(await new BeatRelay.ModMenu.ReleaseCheck(client, installed).GetUpdateAsync() == expected,
+            $"Unexpected update from {installed} to {tag}.");
+    }
+
+    using var offline = new HttpClient(new FakeHttpMessageHandler(_ => throw new HttpRequestException()));
+    Assert(await new BeatRelay.ModMenu.ReleaseCheck(offline, "0.1.1").GetUpdateAsync() == null, "Offline menu showed an update.");
+}
+
+static void RunLeaderboardStyleTest()
+{
+    var config = new OverlayConfig { ExpandedShowScore = true, ExpandedShowAccuracy = true,
+        ExpandedShowNames = true, ExpandedShowPp = true, ExpandedShowModifiers = true,
+        CollapsedShowNames = false, CollapsedShowModifiers = false, CollapsedShowScore = false,
+        CollapsedShowAccuracy = true, CollapsedShowPp = true };
+    var model = new OverlayViewModel { SourceName = "ScoreSaber", IsRanked = true, SupportsPp = true };
+    var row = new OverlayRowViewModel { Rank = 42, PlayerName = "You", IsLocalPlayer = true,
+        Modifiers = "FS,GN", Score = 1256765, Accuracy = .9681, ValueText = "577.33pp" };
+    var ss = LeaderboardRowStyle.Fields(config, model, row, true);
+    Assert(ss.SequenceEqual(new[] { "#42", "You", "<color=#3EACE3><size=90.769%>FS,GN</size></color>",
+        "<color=#F4F6FA>1,256,765</color>", "<color=#E5B80B>96.81%</color>", "<color=#847BFF>577.33pp</color>" }),
+        "ScoreSaber layout or style mismatch.");
+    model.SourceName = "BeatLeader";
+    var bl = LeaderboardRowStyle.Fields(config, model, row, true);
+    Assert(bl[0] == "42" && bl[1] == "You" && bl[2].Contains("#999999") && bl[3].Contains("96.81<size=70%>%") &&
+        bl[4] == "<color=#B856FF>577.33<size=70%>pp</size></color>" && bl[5].Contains("1 256 765"),
+        "BeatLeader layout or style mismatch.");
+    row.Accuracy = .9585;
+    Assert(LeaderboardRowStyle.Fields(config, model, row, true)[3].Contains("#F7A96E"), "BeatLeader 95.85% tint mismatch.");
+    row.Accuracy = .99;
+    Assert(LeaderboardRowStyle.Fields(config, model, row, true)[3].Contains("#FD7853"), "BeatLeader 99% tint mismatch.");
+    Assert(bl[2].Contains("<size=70.588%>FS,GN") && LeaderboardRowStyle.CenterColumn(false, 0) &&
+        LeaderboardRowStyle.CenterColumn(false, 3) && LeaderboardRowStyle.CenterColumn(false, 4) &&
+        !LeaderboardRowStyle.CenterColumn(false, 2), "BeatLeader cell sizing or alignment mismatch.");
+    Assert(LeaderboardRowStyle.MinimumWidth(false, 0) == 0 && LeaderboardRowStyle.MinimumWidth(true, 0) == 0 &&
+        !LeaderboardRowStyle.CenterColumn(true, 0) && LeaderboardRowStyle.CenterColumn(true, 2),
+        "Rank columns must use the visible ranks and provider-specific alignment.");
+    Assert(LeaderboardRowStyle.ScoreSaberWashAlpha == .1f && LeaderboardRowStyle.BeatLeaderWashAlpha == .3f &&
+        LeaderboardRowStyle.RowPitch(false) < LeaderboardRowStyle.RowPitch(true), "Native row styling mismatch.");
+    var layout = new OverlayContentLayout(new[] { 2d, 6d, 0d, 0d, 5d, 6d }, 1.5, .9, 1.1);
+    Assert(Math.Abs(layout.Positions[1] - 4d) < 1e-6 && Math.Abs(layout.Positions[4] - 11.5d) < 1e-6 &&
+        Math.Abs(layout.Width - layout.Positions[5] - 6d - layout.Positions[0]) < 1e-6,
+        "Hidden fields must consume no gap and both outer margins must be equal.");
+    row.Rank = -1;
+    Assert(LeaderboardRowStyle.Fields(config, model, row, true)[0] == "?", "Unknown BeatLeader rank mismatch.");
+    model.SourceName = "ScoreSaber";
+    row.Rank = 1234;
+    Assert(LeaderboardRowStyle.Fields(config, model, row, true)[0] == "#1,234", "ScoreSaber rank grouping mismatch.");
+    model.SourceName = "BeatLeader";
+    row.Rank = 42;
+    row.Accuracy = 1;
+    Assert(LeaderboardRowStyle.Fields(config, model, row, true)[3].Contains("#FF6347"), "High accuracy color mismatch.");
+    row.Accuracy = 0;
+    Assert(LeaderboardRowStyle.Fields(config, model, row, true)[3].Contains("#EDFF9E"), "Low accuracy color mismatch.");
+    foreach (var provider in new[] { "BeatLeader", "ScoreSaber" })
+    {
+        model.SourceName = provider;
+        var compact = LeaderboardRowStyle.Fields(config, model, row, false);
+        Assert(compact.Count(x => x.Length > 0) == 3 && compact[1] == "" && compact[2] == "", "Hidden fields must collapse.");
+        model.IsRanked = model.SupportsPp = false;
+        var unranked = LeaderboardRowStyle.Fields(config, model, row, false);
+        var scoreColumn = provider == "BeatLeader" ? 5 : 3;
+        var accuracyColumn = provider == "BeatLeader" ? 3 : 4;
+        Assert(unranked[scoreColumn] == "" && unranked[accuracyColumn].Contains("%") &&
+            !unranked.Any(x => x.Contains("pp")), "Unranked maps must keep accuracy without substituting score.");
+        foreach (var expanded in new[] { false, true })
+        foreach (var showPp in new[] { false, true })
+        foreach (var showScore in new[] { false, true })
+        {
+            config.SetShowPp(expanded, showPp);
+            config.SetShowScore(expanded, showScore);
+            config.Normalize();
+            var fields = LeaderboardRowStyle.Fields(config, model, row, expanded);
+            Assert((fields[scoreColumn].Length > 0) == showScore, "Only the Score switch can enable score.");
+        }
+        config.CollapsedShowScore = false;
+        model.IsRanked = model.SupportsPp = true;
+    }
+}
 
 static void RunPluginStartupSmokeTest()
 {
@@ -174,7 +335,7 @@ static void RunBeatLeaderNestedSongResponseTest()
     var difficulties = parsed?.ResolveDifficulties();
 
     Assert(difficulties != null && difficulties.Count == 1, "Expected nested BeatLeader song difficulties to resolve.");
-    var expert = difficulties[0];
+    var expert = difficulties![0];
     Assert(expert.MaxScore == 1149195, "Expected nested BeatLeader max score to parse.");
     Assert(Math.Abs(expert.AccRating.GetValueOrDefault() - 10.143687d) < 0.000001d, "Expected nested BeatLeader acc rating to parse.");
 }
@@ -185,7 +346,7 @@ static void RunScoreSaberEndpointBuilderTest()
     var uri = endpoints.BuildLeaderboardScoresUri("ABCDEF", "Expert+", "Standard", 2, 50, realmId: 3);
 
     Assert(
-        uri.ToString() == "https://scoresaber.com/api/v2/leaderboards/hash/abcdef/SoloStandard/9/scores?page=2&limit=50&sort=score&sortDirection=desc",
+        uri.ToString() == "https://scoresaber.com/api/v2/leaderboards/hash/abcdef/SoloStandard/9/scores?page=2&limit=50&sort=score&sortDirection=desc&realmId=3",
         $"Unexpected ScoreSaber leaderboard URI: {uri}");
 
 
@@ -258,9 +419,12 @@ static async Task RunScoreSaberApiClientSmartRequestTestAsync()
         var path = request.RequestUri?.PathAndQuery ?? string.Empty;
         var json = path switch
         {
-            "/api/v2/leaderboards/hash/abcdef/SoloStandard/9" => leaderboardInfoJson,
-            "/api/v2/leaderboards/hash/abcdef/SoloStandard/9/scores?page=1&limit=10&sort=score&sortDirection=desc" => firstPageJson,
-            "/api/v2/leaderboards/hash/abcdef/SoloStandard/9/scores?page=2&limit=10&sort=score&sortDirection=desc" => secondPageJson,
+            "/api/v2/leaderboards/hash/abcdef/SoloStandard/9?realmId=3" => leaderboardInfoJson,
+            "/api/v2/leaderboards/hash/abcdef/SoloStandard/9?realmId=2" => leaderboardInfoJson,
+            "/api/v2/leaderboards/hash/abcdef/SoloStandard/9/scores?page=1&limit=10&sort=score&sortDirection=desc&realmId=3" => firstPageJson,
+            "/api/v2/leaderboards/hash/abcdef/SoloStandard/9/scores?page=2&limit=10&sort=score&sortDirection=desc&realmId=3" => secondPageJson,
+            "/api/v2/players/76561198000000000/scores?leaderboardId=12345&limit=1&page=1&sort=top&realmId=3" =>
+                """{"data":[{"score":{"id":42,"rank":15,"player":{"id":"76561198000000000","avatar":"/avatars/local.png"}},"leaderboard":{"id":12345,"realm":{"realmId":3}}}]}""",
             _ => throw new InvalidOperationException("Unexpected ScoreSaber request: " + path)
         };
 
@@ -277,6 +441,7 @@ static async Task RunScoreSaberApiClientSmartRequestTestAsync()
         new ScoreSaberEndpointBuilder("https://scoresaber.com"),
         new OverlayLogger(Path.Combine(testRoot, "Logs")));
 
+    client.RealmIdProvider = () => 3;
     var firstPage = await client.GetLeaderboardScoresAsync("ABCDEF", "Expert+", "Standard", 1, 10, CancellationToken.None);
     Assert(firstPage.IsSuccess, $"Expected ScoreSaber first page success: {firstPage.ErrorMessage}");
     Assert(firstPage.Value?.Data.Any(score => score.Player?.Id == "76561198000000000" && score.Rank == 15) == true, "Expected playerScore to be merged into ScoreSaber page data.");
@@ -288,29 +453,173 @@ static async Task RunScoreSaberApiClientSmartRequestTestAsync()
     var secondPage = await client.GetLeaderboardScoresAsync("ABCDEF", "Expert+", "Standard", 2, 10, CancellationToken.None);
     Assert(secondPage.IsSuccess, $"Expected ScoreSaber second page success: {secondPage.ErrorMessage}");
 
-    Assert(handler.RequestCount == 3, $"Expected info + two score-page requests, got {handler.RequestCount}.");
-    Assert(handler.RequestUris[0].PathAndQuery == "/api/v2/leaderboards/hash/abcdef/SoloStandard/9", "Expected first ScoreSaber request to fetch leaderboard info.");
-    Assert(!handler.RequestUris[1].PathAndQuery.Contains("realmId", StringComparison.Ordinal), "Anonymous ScoreSaber score requests should not send realmId.");
+    Assert(handler.RequestCount == 4, $"Expected info + PB + two score-page requests, got {handler.RequestCount}.");
+    Assert(handler.RequestUris[0].PathAndQuery == "/api/v2/leaderboards/hash/abcdef/SoloStandard/9?realmId=3", "Expected first ScoreSaber request to fetch leaderboard info.");
+    Assert(handler.RequestUris.All(uri => uri.Query.Contains("realmId=3")), "All pages must use the selected realm.");
     Assert(!handler.RequestUris[1].PathAndQuery.Contains("includePlayerScore", StringComparison.Ordinal), "Anonymous ScoreSaber score requests should not request authenticated playerScore data.");
-    Assert(handler.RequestUris[2].PathAndQuery.Contains("page=2", StringComparison.Ordinal), "Expected second ScoreSaber page request.");
+    Assert(handler.RequestUris[3].PathAndQuery.Contains("page=2", StringComparison.Ordinal), "Expected second ScoreSaber page request.");
+    client.RealmIdProvider = () => 2;
+    var mismatch = await client.GetLeaderboardScoresAsync("ABCDEF", "Expert+", "Standard", 1, 10, CancellationToken.None);
+    Assert(!mismatch.IsSuccess && handler.RequestCount == 5, "Changing realms must reject mismatched info before loading scores.");
     Assert(!handler.RequestUris.Skip(1).Any(uri => uri.PathAndQuery.EndsWith("/basic", StringComparison.Ordinal)), "ScoreSaber smart path should not fetch player profiles.");
-    Assert(!handler.RequestUris.Skip(1).Any(uri => uri.PathAndQuery.Contains("/players/76561198000000000/scores", StringComparison.Ordinal)), "Cached playerScore should avoid a player scores request.");
+
+}
+
+static async Task RunScoreSaberRequestCacheTestAsync()
+{
+    var initialInfo = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var realm = 1;
+    var throttle = false;
+    var handler = new FakeHttpMessageHandler((request, _) =>
+    {
+        var uri = request.RequestUri!;
+        if (throttle)
+        {
+            var response = new HttpResponseMessage((HttpStatusCode)429);
+            response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMinutes(1));
+            return Task.FromResult(response);
+        }
+        if (uri.AbsolutePath.Contains("/players/"))
+        {
+            return Task.FromResult(Json("""{"data":[]}"""));
+        }
+        if (uri.AbsolutePath.EndsWith("/scores"))
+        {
+            return Task.FromResult(uri.Query.Contains("limit=1&")
+                ? Json("""{"metadata":{"page":1,"itemsPerPage":1,"totalItems":1},"data":[{"rank":1,"modifiedScore":500}]}""")
+                : Json("""{"metadata":{"page":1,"itemsPerPage":2,"totalItems":2},"data":[{"rank":1,"modifiedScore":500}]}"""));
+        }
+        if (uri.AbsolutePath.Contains("/cached/") && uri.Query == "?realmId=1")
+        {
+            return initialInfo.Task;
+        }
+        return Task.FromResult(Info(realm));
+    });
+    using var http = new HttpClient(handler);
+    using var cancellation = new CancellationTokenSource();
+    var client = new ScoreSaberApiClient(http, new BeatLeaderRateLimiter(TimeSpan.Zero, () => DateTimeOffset.UtcNow, Task.Delay),
+        new NullOverlayLogger()) { RealmIdProvider = () => realm };
+    Task<BeatLeaderApiResult<LeaderboardScoresResponse>> Fetch(string hash, int count = 1, CancellationToken token = default) =>
+        client.GetLeaderboardScoresAsync(hash, "ExpertPlus", "Standard", 1, count, token);
+
+    var preview = Fetch("cached", token: cancellation.Token);
+    var gameplay = Fetch("cached");
+    Assert(handler.RequestCount == 1, "Overlapping callers should share the map info request.");
+    cancellation.Cancel();
+    try
+    {
+        await preview;
+        throw new InvalidOperationException("The canceled ScoreSaber caller completed successfully.");
+    }
+    catch (OperationCanceledException)
+    {
+    }
+    initialInfo.SetResult(Info(1));
+    var loaded = await gameplay;
+    Assert(loaded.IsSuccess && handler.RequestCount == 2, "Canceling the preview should leave the gameplay request active.");
+    loaded.Value!.Data[0].Rank = 99;
+    Assert((await Fetch("CACHED")).Value?.Data[0].Rank == 1 && handler.RequestCount == 2,
+        "Restart should reuse the complete page without sharing mutable results.");
+    await Fetch("cached", count: 2);
+    await Fetch("cached", count: 2);
+    Assert(handler.RequestCount == 4, "Incomplete score pages should remain eligible for refresh.");
+
+    Task<BeatLeaderApiResult<BeatLeaderScoreDto>> GetPlayer(string player) =>
+        client.GetPlayerBestAsync("general", player, "cached", "ExpertPlus", "Standard", CancellationToken.None);
+    Assert(!(await GetPlayer("10")).IsSuccess && !(await GetPlayer("10")).IsSuccess &&
+        !(await GetPlayer("11")).IsSuccess && handler.RequestCount == 6,
+        "Reuse an empty PB only for the same player.");
+    realm = 2;
+    Assert((await Fetch("cached")).Value?.Container?.RealmId == 2 && handler.RequestCount == 8,
+        "A realm switch should fetch its own map info and score page.");
+    realm = 1;
+    Assert((await Fetch("cached")).Value?.Container?.RealmId == 1 && handler.RequestCount == 8,
+        "Switching back should reuse the original realm cache.");
+
+    throttle = true;
+    Assert((int?)((await Fetch("throttled")).StatusCode) == 429 &&
+        (int?)((await Fetch("also-throttled")).StatusCode) == 429 && handler.RequestCount == 9,
+        "Retry-After must suppress subsequent requests during the cooldown.");
+    Assert((await Fetch("cached")).IsSuccess && handler.RequestCount == 9, "Rate limiting should leave cached pages available.");
+
+    static HttpResponseMessage Json(string json) => new(HttpStatusCode.OK) { Content = new StringContent(json) };
+    static HttpResponseMessage Info(int id) =>
+        Json($$$"""{"id":12345,"totalScores":1,"realm":{"realmId":{{{id}}},"leaderboardStatus":"UNRANKED","stars":0}}""");
+}
+
+static async Task RunSharedScoreSaberBoardTestAsync()
+{
+    const string shared = """{"id":1967164,"maxScore":1492355,"totalScores":190,"realm":{"realmId":1,"realmName":"Default","leaderboardStatus":"UNRANKED","stars":0}}""";
+    const string row = """{"id":123,"rank":1,"modifiedScore":1400000,"accuracy":0.938,"pp":0,"player":{"id":"42","name":"Player"}}""";
+    var info = shared;
+    var score = row;
+    var realm = 2;
+    var handler = new FakeHttpMessageHandler(request =>
+    {
+        var path = request.RequestUri!.AbsolutePath;
+        var json = path.Contains("/players/")
+            ? $$"""{"data":[{"leaderboard":{{info}},"score":{{score}}}]}"""
+            : path.EndsWith("/scores")
+                ? $$"""{"metadata":{"page":1,"itemsPerPage":10,"totalItems":190},"data":[{{score}}]}"""
+                : info;
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
+    });
+    using var http = new HttpClient(handler);
+    var client = new ScoreSaberApiClient(http, new BeatLeaderRateLimiter(TimeSpan.Zero, () => DateTimeOffset.UtcNow, Task.Delay),
+        new NullOverlayLogger()) { RealmIdProvider = () => realm };
+    Task<BeatLeaderApiResult<LeaderboardScoresResponse>> Fetch(string hash) =>
+        client.GetLeaderboardScoresAsync(hash, "ExpertPlus", "Standard", 1, 10, CancellationToken.None);
+
+    var result = await Fetch("miren");
+    var board = result.Value?.Container;
+    Assert(result.IsSuccess && board is { RealmId: 1, Ranked: false, SupportsPp: false, RankByPp: false }
+        && board.MatchesRequestedRealm(2) && !board.MatchesRequestedRealm(1), "Preview rejected or mislabeled the shared PPv3 board.");
+    var pb = await client.GetPlayerBestAsync("general", "42", "miren", "ExpertPlus", "Standard", CancellationToken.None);
+    Assert(pb.IsSuccess && handler.RequestCount == 3 && handler.RequestUris[0].Query.Contains("realmId=2")
+        && handler.RequestUris.Skip(1).All(uri => uri.Query.Contains("realmId=1")), "Shared scores and PB must use Default.");
+
+    var manager = new BeatLeaderOverlaySessionManager(client, new OverlayStateMachine(new OverlayConfig()),
+        new NullOverlayLogger(), new PpCurveCache(http), () => realm);
+    var session = await manager.StartAsync(new BeatmapSessionInfo { Hash = "miren", Difficulty = "ExpertPlus", Mode = "Standard" },
+        null, CancellationToken.None);
+    Assert(session.IsStarted && session.Cache is { HasUsableRows: true, Ranked: false, SupportsPp: false }
+        && !handler.RequestUris.Any(uri => uri.AbsolutePath.Contains("pp-curve")), "Unranked gameplay requires scores only.");
+    manager.End();
+
+    info = shared.Replace("UNRANKED", "RANKED").Replace("\"stars\":0", "\"stars\":12.23");
+    Assert(!(await Fetch("wrongrealm")).IsSuccess, "Ranked Default board leaked into PPv3.");
+    info = info.Replace("\"realmId\":1", "\"realmId\":2").Replace("Default", "PPv3");
+    var ranked = await Fetch("ranked");
+    Assert(ranked.Value?.Container is { RealmId: 2, SupportsPp: true } && handler.RequestUris.Last().Query.Contains("realmId=2"),
+        "PPv3 selection was lost after shared unranked map.");
+    info = shared.Replace("UNRANKED", "QUALIFIED");
+    Assert(!(await Fetch("qualified")).IsSuccess, "Qualified board accepted as shared.");
+    info = shared;
+    score = row.Replace("\"pp\":0", "\"pp\":300");
+    Assert(!(await Fetch("conflict")).IsSuccess, "Positive PP leaked into a shared board.");
+    score = row;
+    realm = 3;
+    Assert(!(await Fetch("another")).IsSuccess, "Shared board fallback applied to another realm.");
+    realm = 1;
+    var normal = await Fetch("miren");
+    Assert(normal.Value?.Container?.MatchesRequestedRealm(1) == true, "Default board stopped working.");
 }
 
 static void RunOverlayConfigDefaultsTest()
 {
+    var manager = new ConfigManager(CreateTestRoot());
+    Directory.CreateDirectory(manager.ConfigDirectory);
+    File.WriteAllText(manager.ConfigPath, """{"ShowBigRank":true,"ExpandedShowBigRank":true,"CollapsedBigRankScale":1.2,"DynamicPpScore":true,"CollapsedShowScore":false,"ExpandedShowScore":true}""");
+    var migrated = manager.LoadOrCreate();
+    Assert(!migrated.CollapsedShowScore && migrated.ExpandedShowScore, "Manual Score settings must survive migration.");
+    Assert(!File.ReadAllText(manager.ConfigPath).Contains("DynamicPpScore"), "Obsolete score option survived migration.");
+
     var config = new OverlayConfig();
     Assert(!config.EnableDesktopOverlay, "Desktop overlay default should be off.");
-    Assert(config.DynamicPpScore, "Dynamic pp/score default should be on.");
     Assert(Math.Abs(config.ExpandOnBreakSeconds - 3.5) < 0.001, "Expand-on-break default should be 3.5 seconds.");
     Assert(config.VisiblePlayerCount == 2, "Visible players default should be 2.");
     Assert(!config.PreviewExpanded, "Preview mode default should be collapsed.");
-    Assert(!config.GetShowBigRank(expanded: false), "Collapsed big rank default should be off.");
-    Assert(!config.GetShowBigRank(expanded: true), "Expanded big rank default should be off.");
-    Assert(Math.Abs(config.GetPlayerRowScale(expanded: false) - 1.0) < 0.001, "Collapsed player row scale default should be 1.00.");
-    Assert(Math.Abs(config.GetPlayerRowScale(expanded: true) - 1.0) < 0.001, "Expanded player row scale default should be 1.00.");
-    Assert(Math.Abs(config.GetEffectivePlayerRowScale(expanded: false) - 1.8) < 0.001, "Collapsed player row scale 1.00 should render like the old 0.90.");
-    Assert(Math.Abs(config.GetEffectivePlayerRowScale(expanded: true) - 1.8) < 0.001, "Expanded player row scale 1.00 should render like the old 0.90.");
+    Assert(!File.ReadAllText(manager.ConfigPath).Contains("BigRank"), "Obsolete rank heading options survived migration.");
     Assert(Math.Abs(config.InGameOverlayScale - 1.0) < 0.001, "In-game overlay scale default should be 1.00.");
     Assert(Math.Abs(config.GetBackgroundOpacity(expanded: false) - 0.0) < 0.001, "Collapsed background opacity default should be 0%.");
     Assert(Math.Abs(config.GetBackgroundOpacity(expanded: true) - 0.0) < 0.001, "Expanded background opacity default should be 0%.");
@@ -326,24 +635,6 @@ static void RunOverlayConfigDefaultsTest()
     config.Normalize();
     Assert(config.VisiblePlayerCount == OverlayConfig.MaxVisiblePlayerCount, "Visible players should clamp to the configured maximum.");
 
-    config.DynamicPpScore = true;
-    config.CollapsedShowPp = false;
-    config.ExpandedShowPp = false;
-    config.Normalize();
-    Assert(!config.DynamicPpScore, "Dynamic pp/score should disable when PP is hidden in every available mode.");
-
-    config.AlwaysExpand = false;
-    config.CollapsedShowPp = true;
-    config.ExpandedShowPp = true;
-    Assert(config.CountAvailableShowPpOptions() == 2, "Both Show PP toggles should count when collapsed and expanded are available.");
-
-    config.AlwaysExpand = true;
-    Assert(config.CountAvailableShowPpOptions() == 1, "Only expanded Show PP should count when Always Expand is on.");
-
-    config.ExpandedShowPp = false;
-    config.DynamicPpScore = true;
-    config.Normalize();
-    Assert(!config.DynamicPpScore, "Dynamic pp/score should disable when Always Expand hides the only enabled collapsed Show PP option.");
 }
 
 static void RunBeatLeaderModifierPolicyTest()
@@ -402,14 +693,90 @@ static void RunScoreSaberModifierPolicyTest()
         allowPositiveModifiers: true,
         out var positiveEnabled,
         out _);
+    ScoreSaberModifierPolicy.TryResolveScoreModifierMultipliers(new[] { "FS", "NB" }, false, true,
+        out var positive, out var negative, new Dictionary<string, double> { ["FS"] = .09, ["NB"] = -.10 });
+    Assert(Math.Abs(positive * negative - .99) < .00001, "Realm values should override defaults and add across signs.");
     Assert(positiveEnabledFound, "ScoreSaber positives should resolve when the realm enables positive modifiers.");
-    Assert(Math.Abs(positiveEnabled - 1.19d) < 0.0001d, $"Expected enabled ScoreSaber positive multiplier 1.19, got {positiveEnabled}.");
+    // ScoreSaber's own values: FS +0.08, GN +0.04 (realm.modifierValues), added together.
+    Assert(Math.Abs(positiveEnabled - 1.12d) < 0.0001d, $"Expected enabled ScoreSaber positive multiplier 1.12, got {positiveEnabled}.");
+
+    // Values add rather than multiply: SS (-0.30) + NB (-0.10) = 0.60, not 0.7 x 0.9 = 0.63.
+    ScoreSaberModifierPolicy.TryResolveScoreModifierMultipliers(
+        new[] { "Slower Song", "No Bombs" },
+        includeNoFailPenalty: false,
+        allowPositiveModifiers: false,
+        out _,
+        out var combinedNegative);
+    Assert(Math.Abs(combinedNegative - 0.6d) < 0.0001d, $"Expected ScoreSaber SS+NB multiplier 0.60, got {combinedNegative}.");
+
+    // Mixed signs on a positive-modifier map also add: FS (+0.08) + NB (-0.10) = 0.98.
+    ScoreSaberModifierPolicy.TryResolveScoreModifierMultipliers(
+        new[] { "Faster Song", "No Bombs" },
+        includeNoFailPenalty: false,
+        allowPositiveModifiers: true,
+        out var mixedPositive,
+        out var mixedNegative);
+    Assert(Math.Abs((mixedPositive * mixedNegative) - 0.98d) < 0.0001d, $"Expected ScoreSaber FS+NB total 0.98, got {mixedPositive * mixedNegative}.");
 }
+
+static async Task RunCurveCacheTestAsync()
+{
+    const string ppv3 = """{"curve":[[1,5],[0.95,1],[0,0]],"maxPP":200,"positiveModifierCurve":[]}""";
+    const string bl = """{"hasPp":true,"points":[[0,0],[0.95,500],[1,900]]}""";
+    var handler = new FakeHttpMessageHandler(r => new HttpResponseMessage(HttpStatusCode.OK)
+    {
+        Content = new StringContent(r.RequestUri!.Host == "api.beatleader.com" ? bl :
+            r.RequestUri.AbsolutePath.Contains("/1/") ? """{"curve":[[1,1],[0,0]]}""" : ppv3)
+    });
+    using var http = new HttpClient(handler);
+    var curves = new PpCurveCache(http);
+    var curve = await curves.GetAsync("123", 2, "", default);
+    Assert(curve != null && Math.Abs(curve.Calculate(.975, 0, false, false)!.Value - 600) < .001, "PPv3 interpolation failed.");
+    await curves.GetAsync("234", 2, "", default);
+    Assert(ReferenceEquals(curve, await curves.GetAsync("123", 2, "FS", default)), "PPv3 must reuse its map curve.");
+    await curves.GetAsync("123", 1, "", default);
+    await curves.GetAsync("234", 1, "", default);
+    await curves.GetAsync("123", null, "", default);
+    var combo = await curves.GetAsync("123", null, "SS,NA", default);
+    await curves.GetAsync("123", null, "SS,NA", default);
+    Assert(handler.RequestCount == 5 && handler.LastRequestUri!.Query.Contains("SS%2CNA"), "Curve keys or modifier encoding incorrect.");
+    var cache = new LeaderboardSessionCache("abc", "Expert", "Standard");
+    var page = BuildPageResponse(1, 10, 10, 1, 10, true, "ScoreSaber");
+    page.Container!.RealmId = 2;
+    cache.ApplyPage(page);
+    cache.Curve = curve;
+    var state = new BeatmapRunState { CurrentModifiedScore = 10000, Accuracy = .95 };
+    foreach (var mod in new[] { "NO", "NB", "NA", "SS", "NF", "FS", "DA", "PM" })
+    {
+        state.ActiveModifiers = new[] { mod };
+        state.IsFailedWithNoFail = false;
+        var pp = new ProjectionEngine().Project(state, cache).ProjectedPp;
+        Assert(pp == (mod is "NO" or "NB" or "NA" or "SS" ? 0 : 200), $"Incorrect PPv3 {mod} value {pp}");
+    }
+    state.ActiveModifiers = new[] { "NF" };
+    state.IsFailedWithNoFail = true;
+    Assert(new ProjectionEngine().Project(state, cache).ProjectedPp == 0, "Failed NF must zero PPv3.");
+    var ranked = BuildRankedPpComparisonCache();
+    ranked.Curve = combo;
+    state.IsFailedWithNoFail = false;
+    state.ActiveModifiers = new[] { "SS", "NA" };
+    Assert(new ProjectionEngine().Project(state, ranked).ProjectedPp == 500, "BeatLeader curve already includes modifiers.");
+    var retry = new FakeHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+    using var offline = new HttpClient(retry);
+    var missing = new PpCurveCache(offline);
+    await missing.GetAsync("123", 2, "", default);
+    await missing.GetAsync("123", 2, "", default);
+    Assert(retry.RequestCount == 2, "Failed curve requests should be retried.");
+}
+
+static PpCurve MainFixture() => PpCurve.ParseScoreSaber("""{"curve":[[1,5],[0.95,1],[0,0]]}""", 1)!;
 
 static void RunScoreSaberPpCurveTest()
 {
-    var pp = ScoreSaberPpCalculator.Calculate(stars: 10d, accuracy: 0.95d);
-    Assert(Math.Abs(pp - 421.17208413d) < 0.0001d, $"Expected 10 star 95% ScoreSaber PP to use the curve baseline, got {pp}.");
+    var main = PpCurve.ParseScoreSaber("""{"curve":[[1,5.367394282890631],[0.9925,2.685667856592722],[0.99125,2.4902905794106913],[0,0]]}""", 1)!;
+    Assert(Math.Abs(main.Calculate(0.9919032445951965, 4.79, false, false)!.Value - 522.9636213835336) < .00001, "ScoreSaber Main live score regression.");
+    var pp = MainFixture().Calculate(0.95, 10, false, false)!.Value;
+    Assert(Math.Abs(pp - 421.14d) < 0.0001d, $"Expected 10 star 95% ScoreSaber PP to use the curve baseline, got {pp}.");
 }
 
 static void RunScoreSaberRankingModeTest()
@@ -436,6 +803,7 @@ static void RunScoreSaberRankingModeTest()
         }
     });
 
+    cache.Curve = MainFixture();
     var projection = new ProjectionEngine().Project(
         new BeatmapRunState
         {
@@ -446,9 +814,9 @@ static void RunScoreSaberRankingModeTest()
         cache,
         useRawPpRank: true);
 
-    Assert(projection.ProjectedRank == 1, $"ScoreSaber projection must rank by accuracy, got rank {projection.ProjectedRank}.");
+    Assert(projection.ProjectedRank == 1, $"ScoreSaber projection must rank by projected modified score, got rank {projection.ProjectedRank}.");
     Assert(projection.RankingPp == null, "ScoreSaber projection must not use PP as the ranking comparator.");
-    Assert(Math.Abs(projection.ProjectedPp.GetValueOrDefault() - 421.17208413d) < 0.0001d, $"Expected ScoreSaber curve PP, got {projection.ProjectedPp}.");
+    Assert(Math.Abs(projection.ProjectedPp.GetValueOrDefault() - 421.14d) < 0.0001d, $"Expected ScoreSaber curve PP, got {projection.ProjectedPp}.");
 }
 
 static void RunScoreSaberFailedNoFailUsesEffectiveAccuracyTest()
@@ -477,6 +845,7 @@ static void RunScoreSaberFailedNoFailUsesEffectiveAccuracyTest()
     });
     cache.ApplyScoreModifierMultipliers(1d, 0.5d);
 
+    cache.Curve = MainFixture();
     var projection = new ProjectionEngine().Project(
         new BeatmapRunState
         {
@@ -490,10 +859,64 @@ static void RunScoreSaberFailedNoFailUsesEffectiveAccuracyTest()
         cache,
         useRawPpRank: true);
 
-    var expectedPp = ScoreSaberPpCalculator.Calculate(stars: 10d, accuracy: 0.475d);
+    var expectedPp = 421.14d * 0.5d;
     Assert(projection.ProjectedFinalScore == 475000, $"Expected failed ScoreSaber NF score to be 50% of projected score, got {projection.ProjectedFinalScore}.");
     Assert(projection.ProjectedRank == 3, $"Expected failed ScoreSaber NF rank to use effective 47.5% accuracy, got rank {projection.ProjectedRank}.");
     Assert(Math.Abs(projection.ProjectedPp.GetValueOrDefault() - expectedPp) < 0.0001d, $"Expected failed ScoreSaber NF PP to use effective 47.5% accuracy, got {projection.ProjectedPp}.");
+}
+
+static void RunScoreSaberNegativeModifierRankDoesNotDriftTest()
+{
+    // In-game, KnownMaxModifiedScore is the cache's modifier-adjusted max (as OverlayStateMachine
+    // sets it). The modifier must still be applied exactly once, so a steady 95% Slower Song run
+    // (0.95 x 0.70 = 665000) holds the same rank from early to late in the song.
+    var cache = new LeaderboardSessionCache("abc", "ExpertPlus", "Standard");
+    cache.ApplyPage(new LeaderboardScoresResponse
+    {
+        Metadata = new LeaderboardMetadata { Page = 1, ItemsPerPage = 5, Total = 5 },
+        Container = new LeaderboardContainer
+        {
+            LeaderboardId = "ss-negative-mods",
+            Ranked = true,
+            SourceName = "ScoreSaber",
+            RankByPp = false,
+            SupportsPp = true,
+            UsesScoreSaberPpCurve = true,
+            Stars = 10d,
+            MaxScore = 1000000
+        },
+        Data = new List<BeatLeaderScoreDto>
+        {
+            new() { Id = 1, Rank = 1, ModifiedScore = 900000, Accuracy = 0.90d, Pp = 300d, Player = new BeatLeaderPlayerDto { Id = "p1", Name = "A" } },
+            new() { Id = 2, Rank = 2, ModifiedScore = 700000, Accuracy = 0.70d, Pp = 50d, Player = new BeatLeaderPlayerDto { Id = "p2", Name = "B" } },
+            new() { Id = 3, Rank = 3, ModifiedScore = 680000, Accuracy = 0.68d, Pp = 45d, Player = new BeatLeaderPlayerDto { Id = "p3", Name = "C" } },
+            new() { Id = 4, Rank = 4, ModifiedScore = 660000, Accuracy = 0.66d, Pp = 40d, Player = new BeatLeaderPlayerDto { Id = "p4", Name = "D" } },
+            new() { Id = 5, Rank = 5, ModifiedScore = 500000, Accuracy = 0.50d, Pp = 10d, Player = new BeatLeaderPlayerDto { Id = "p5", Name = "E" } }
+        }
+    });
+    cache.ApplyScoreModifierMultipliers(1d, 0.7d);
+
+    cache.Curve = MainFixture();
+    foreach (var progress in new[] { 0.1d, 0.5d, 0.9d })
+    {
+        var unmodified = (int)Math.Round(1000000 * 0.95d * progress);
+        var projection = new ProjectionEngine().Project(
+            new BeatmapRunState
+            {
+                CurrentScore = unmodified,
+                CurrentModifiedScore = (int)Math.Round(unmodified * 0.7d),
+                Accuracy = 0.95d,
+                SongProgressRatio = progress,
+                KnownMaxModifiedScore = cache.EffectiveMaxScore,
+                ActiveModifiers = new[] { "Slower Song" }
+            },
+            cache);
+
+        Assert(projection.ProjectedFinalScore == 665000, $"Expected SS projected modified score 665000 at {progress:P0}, got {projection.ProjectedFinalScore}.");
+        Assert(projection.ProjectedRank == 4, $"Expected SS run to hold rank 4 at {progress:P0}, got {projection.ProjectedRank}.");
+        var expectedPp = 421.14d * .7d;
+        Assert(Math.Abs(projection.ProjectedPp.GetValueOrDefault() - expectedPp) < 0.0001d, $"Expected SS pp from 66.5% (modified / unmodified max) at {progress:P0}, got {projection.ProjectedPp}.");
+    }
 }
 
 static void RunScoreSaberAccuracyDoesNotFetchOutsideVisibleWindowTest()
@@ -508,7 +931,8 @@ static void RunScoreSaberAccuracyDoesNotFetchOutsideVisibleWindowTest()
     {
         CurrentScore = 120000,
         CurrentModifiedScore = 120000,
-        Accuracy = 0.995,
+        // Just above Top Player's 0.995; an exact tie would rank #2 behind the earlier score.
+        Accuracy = 0.996,
         SongProgressRatio = 0.2,
         ScoredNotes = 40,
         HasRecentNotes = true
@@ -521,8 +945,8 @@ static void RunScoreSaberAccuracyDoesNotFetchOutsideVisibleWindowTest()
 static async Task RunScoreSaberPlayerBestSeedsLocalPageTestAsync()
 {
     var apiClient = new FakeBeatLeaderApiClient { SourceNameValue = "ScoreSaber" };
-    apiClient.Pages[1] = BuildPageResponse(1, 10, 350, 1, 10, true, sourceName: "ScoreSaber");
-    apiClient.Pages[31] = BuildPageResponse(31, 10, 350, 301, 310, true, sourceName: "ScoreSaber");
+    apiClient.Pages[1] = BuildPageResponse(1, 100, 350, 1, 100, true, sourceName: "ScoreSaber");
+    apiClient.Pages[4] = BuildPageResponse(4, 100, 350, 301, 350, true, sourceName: "ScoreSaber");
     apiClient.PlayerBest = new BeatLeaderScoreDto
     {
         Id = 301,
@@ -545,7 +969,12 @@ static async Task RunScoreSaberPlayerBestSeedsLocalPageTestAsync()
 
     Assert(start.IsStarted, "Expected ScoreSaber session to start.");
     Assert(start.Cache?.ScoresByRank.ContainsKey(301) == true, "Expected ScoreSaber player best row to seed the session cache.");
-    Assert(start.Cache?.FetchedPages.Contains(31) == true, "Expected ScoreSaber player best page to be fetched once at session start.");
+    Assert(start.Cache?.FetchedPages.Contains(4) == true && apiClient.LeaderboardRequestCounts.SequenceEqual(new[] { 100, 100 }),
+        "Expected ScoreSaber player best to use the same 100-row pages.");
+    var known = start.Cache!.ScoresByRank[2].PlayerId;
+    await manager.StartAsync(new BeatmapSessionInfo { Hash = "ABCDEF", Difficulty = "Expert", Mode = "Standard" },
+        known, CancellationToken.None);
+    Assert(known.Length > 0 && apiClient.PlayerBestRequests == 1, "A cached player should not require another PB request.");
 }
 
 static void RunLeaderboardContainerModifierValuesTest()
@@ -575,6 +1004,26 @@ static void RunLeaderboardContainerModifierValuesTest()
     Assert(found, "Expected leaderboard container modifierValues to be resolved.");
     Assert(Math.Abs(positive - 1.2d) < 0.0001d, $"Expected FS positive multiplier 1.2, got {positive}.");
     Assert(Math.Abs(negative - 0.8d) < 0.0001d, $"Expected NB negative multiplier 0.8, got {negative}.");
+}
+
+static void RunMissingMaxScoreTest()
+{
+    var cache = new LeaderboardSessionCache("ABCDEF", "ExpertPlus", "Standard");
+    var page = BuildPageResponse(1, 10, 20, 1, 10, false);
+    page.Container!.SourceName = "ScoreSaber";
+    page.Container.MaxScore = 0;
+    foreach (var item in page.Data) item.Accuracy = 0;
+    cache.ApplyPage(page);
+    Assert(cache.MaxScore == null, "A missing maximum must allow local map fallback.");
+    var row = new BeatLeaderScoreRow { BaseScore = 855000, ModifiedScore = 427500, Accuracy = 0 };
+    Assert(cache.DisplayAccuracy(row, 900000) == .95, "Missing accuracy should use the base score in Preview.");
+    cache.ApplyMaxScore(900000);
+    Assert(cache.DisplayAccuracy(row) == .95, "Missing accuracy should use the local maximum in gameplay.");
+    cache.ApplyPage(page);
+    Assert(cache.MaxScore == 900000, "A zero API maximum erased the local score maximum.");
+    var projection = new ProjectionEngine().Project(new BeatmapRunState
+        { Accuracy = 0.95, CurrentScore = 5000 }, cache);
+    Assert(projection.ProjectedFinalScore == 855000, "Zero metadata broke projected modified score.");
 }
 
 static void RunLeaderboardCacheAndProjectionTest()
@@ -676,7 +1125,8 @@ static void RunUnrankedInfersMaxScoreFromRowsTest()
 
     Assert(cache.MaxScore is >= 681140 and <= 681170, $"Expected inferred max score around 681155, got {cache.MaxScore}.");
     Assert(projection.ProjectedFinalScore == 656948, $"Expected inferred-max FS score 656948, got {projection.ProjectedFinalScore}.");
-    Assert(projection.ProjectedRank == 2, $"Expected inferred-max FS projection to rank second, got {projection.ProjectedRank}.");
+    // Ties with an existing score rank below it: the earlier score keeps its place.
+    Assert(projection.ProjectedRank == 3, $"Expected tied inferred-max FS projection to rank third, got {projection.ProjectedRank}.");
 }
 
 static void RunUnrankedPositiveModifierUsesClassicFinalScoreTest()
@@ -712,7 +1162,7 @@ static void RunBeatLeaderUnrankedDisplaysCurrentScoreWhileRankingClassicFinalSco
 
     var localRow = update.ViewModel.Rows.FirstOrDefault(row => row.IsLocalPlayer);
     Assert(update.ViewModel.RankText.StartsWith("#", StringComparison.Ordinal), $"Expected classic final-score rank text, got {update.ViewModel.RankText}.");
-    Assert(localRow?.ValueText == "10,000", $"Expected BeatLeader unranked overlay to display current score, got {localRow?.ValueText}.");
+    Assert(localRow?.ValueText == "" && localRow.Score == 10000, "Unranked scores must stay separate from PP.");
     Assert(update.ViewModel.ProjectedScore == 10000, $"Expected displayed projected score to remain current score, got {update.ViewModel.ProjectedScore}.");
 }
 
@@ -721,7 +1171,6 @@ static void RunUnrankedLeaderboardHidesPpEvenWhenApiClaimsSupport()
     var cache = BuildUnrankedPositiveModifierCache(apiSupportsPp: true);
     var stateMachine = new OverlayStateMachine(new OverlayConfig
     {
-        DynamicPpScore = true,
         ExpandedShowPp = true,
         ExpandedShowScore = false,
         PreviewExpanded = true,
@@ -742,8 +1191,7 @@ static void RunUnrankedLeaderboardHidesPpEvenWhenApiClaimsSupport()
     var localRow = update.ViewModel.Rows.FirstOrDefault(row => row.IsLocalPlayer);
     Assert(update.ViewModel.SupportsPp, "Unranked BeatLeader should keep API PP capability so non-PP row details stay independent.");
     Assert(update.ViewModel.Rows.All(row => !row.ValueText.EndsWith("pp", StringComparison.OrdinalIgnoreCase)), "Unranked rows should not display PP text.");
-    Assert(localRow?.ValueText == "10,000", $"Unranked local row should display current score instead of PP text, got {localRow?.ValueText}.");
-    Assert(update.ViewModel.Rows.Any(row => row.IsLocalPlayer && row.Score == 10000), "Dynamic pp/score should still make current score available on unranked maps.");
+    Assert(localRow?.ValueText == "" && localRow.Score == 10000, "Unranked scores must stay separate from PP.");
 }
 
 static void RunBeatLeaderUnrankedClassicScoreWithoutScoreModifiersTest()
@@ -904,33 +1352,15 @@ static void RunOverlayStateMachineTest()
     runState.IsPaused = false;
     runState.IsReplayMode = true;
     var replay = stateMachine.Update(runState);
-    Assert(replay.ViewModel.Mode == OverlayMode.Expanded, "Replay should keep the overlay expanded.");
-
-    runState.IsReplayMode = false;
-    stateMachine.SetRuntimeAlwaysExpand(true);
-    var replayOverride = stateMachine.Update(runState);
-    Assert(replayOverride.ViewModel.Mode == OverlayMode.Expanded, "Runtime replay override should mimic AlwaysExpand.");
-
-    stateMachine.SetRuntimeAlwaysExpand(false);
-    var afterReplay = stateMachine.Update(runState);
-    Assert(afterReplay.ViewModel.Mode == OverlayMode.Collapsed, "Runtime replay override should clear after replay exit.");
-}
-
-static void RunReplayAlwaysExpandOverrideTest()
-{
-    var config = new OverlayConfig { AlwaysExpand = false };
-    var replayOverride = new ReplayAlwaysExpandOverride(config);
-
-    replayOverride.Enable();
-    Assert(config.AlwaysExpand, "Replay override should use the same AlwaysExpand setting path.");
-
-    replayOverride.Restore();
-    Assert(!config.AlwaysExpand, "Replay override should restore a disabled user AlwaysExpand setting.");
-
-    config.AlwaysExpand = true;
-    replayOverride.Enable();
-    replayOverride.Restore();
-    Assert(config.AlwaysExpand, "Replay override should preserve an enabled user AlwaysExpand setting.");
+    Assert(replay.ViewModel.Mode == OverlayMode.Collapsed, "Automatic replays must stay compact during notes.");
+    runState.IsInPlannedBreak = true;
+    Assert(stateMachine.Update(runState).ViewModel.Mode == OverlayMode.Expanded, "A replay break must expand.");
+    runState.IsInPlannedBreak = false;
+    Assert(stateMachine.Update(runState).ViewModel.Mode == OverlayMode.Collapsed, "Notes after a replay break must collapse.");
+    runState.IsPaused = true;
+    Assert(stateMachine.Update(runState).ViewModel.Mode == OverlayMode.Expanded, "Pause must work in replays.");
+    runState.IsPaused = runState.IsReplayMode = false;
+    Assert(stateMachine.Update(runState).ViewModel.Mode == OverlayMode.Collapsed, "Playback must not change the next live layout.");
 }
 
 static void RunOverlayBreakExpansionRulesTest()
@@ -1115,31 +1545,408 @@ static void RunOverlayRangeFetchHintTest()
     Assert(second.ViewModel.Rows.Any(row => row.PlayerName == "Loading..."), "Expected placeholder rows for unfetched ranks.");
 }
 
+static void RunCounterPreviewLayoutTest()
+{
+    void Check(string position, int distance, float x, float y)
+    {
+        var p = CounterPreviewLayout.Anchor(position, distance, 1, 3.2f, 1.6f, 0.3f, 0.1f);
+        Assert(Math.Abs(p.X - x) < 0.0001f && Math.Abs(p.Y + 1.6f - y) < 0.0001f,
+            $"Unexpected preview placement for {position} at {distance}");
+    }
+    Check("BelowCombo", 0, -3.2f, 0.85f);
+    Check("AboveCombo", 1, -3.2f, 3.8f);
+    Check("BelowMultiplier", 0, 3.2f, 0.95f);
+    Check("AboveMultiplier", -1, 3.2f, 2.1f);
+    Check("BelowEnergy", -1, 0, -0.75f);
+    Check("BelowEnergy", 0, 0, -1.5f);
+    Check("AboveHighway", -1, 0, 2.5f);
+    Assert(CounterPreviewLayout.Anchor("BelowEnergy", 1, 2, 3, 0, 0, 0).Y == -3, "Canvas spacing ignored.");
+    Assert(CounterPreviewLayout.PersonalBest(950, 1000) == 95 && CounterPreviewLayout.PersonalBest(0, 1000) == null
+        && CounterPreviewLayout.PersonalBest(950, null) == null && CounterPreviewLayout.PersonalBest(1100, 1000) == null,
+        "Personal best must require a valid score and a known maximum.");
+    Assert(CounterPreviewLayout.Progress("Original", 180, 120, false) == "1:12"
+        && CounterPreviewLayout.Progress("TimeInBeats", 180, 120, true) == "216.00"
+        && CounterPreviewLayout.Progress("Percent", 180, 120, false) == "40%", "Progress disagrees with sample time.");
+    Assert(CounterPreviewLayout.Rank(90) == "SS" && CounterPreviewLayout.Rank(89.99f) == "S", "Rank boundary mismatch.");
+}
+
+static async Task RunReplayCurveRequirementTestAsync()
+{
+    // A v3 scores page can omit container entirely, including on replays.
+    const string json = """
+        {"metadata":{"page":1,"itemsPerPage":10,"total":1},"data":[
+          {"leaderboardId":"board","id":1,"player":"Other","rank":1,"baseScore":950,"modifiedScore":950,"accuracy":0.95,"pp":0}
+        ]}
+        """;
+    var http = new FakeHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) });
+    using var client = new HttpClient(http);
+    var api = new BeatLeaderApiClient(client, new BeatLeaderRateLimiter(TimeSpan.Zero, () => DateTimeOffset.UtcNow, Task.Delay),
+        new BeatLeaderEndpointBuilder("https://example.test"), new NullOverlayLogger());
+    var page = await api.GetLeaderboardScoresAsync("abcdef", "ExpertPlus", "Standard", 1, 10, CancellationToken.None);
+    var fake = new FakeBeatLeaderApiClient();
+    fake.Pages[1] = page.Value ?? throw new InvalidOperationException("Could not parse scores without container.");
+    var curveHandler = new FakeHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+    using var curveHttp = new HttpClient(curveHandler);
+    var manager = new BeatLeaderOverlaySessionManager(fake, new OverlayStateMachine(new OverlayConfig()),
+        new NullOverlayLogger(), new PpCurveCache(curveHttp));
+    var map = new BeatmapSessionInfo { Hash = "abcdef", Difficulty = "ExpertPlus", Mode = "Standard", IsReplayMode = true };
+    var result = await manager.StartAsync(map, "viewer", CancellationToken.None);
+    Assert(result.IsStarted && result.Cache is { Ranked: false, RankByPp: false, SupportsPp: false }
+        && curveHandler.RequestCount == 0 && fake.PlayerBestRequests == 0, "Unranked replay should start without PP or viewer requests.");
+    var unranked = result.Cache!;
+    Assert(unranked.ReportedMaxScore == null, "Inferred maximum must not be used to calculate a personal best.");
+    unranked.ApplyMaxScore(1000);
+    Assert(unranked.ReportedMaxScore == 1000, "Missing map metadata maximum.");
+    fake.Pages[1].Data[0].Pp = 214;
+    var ranked = new LeaderboardSessionCache("abcdef", "ExpertPlus", "Standard");
+    ranked.ApplyPage(fake.Pages[1]);
+    Assert(ranked.Ranked && ranked.RankByPp && ranked.SupportsPp, "Ranked PP evidence lost without container.");
+}
+
+static void RunPreviewControlsTest()
+{
+    foreach (var fps in new[] { 30, 72, 90, 120, 144 })
+    {
+        var motion = new PositionPreviewMotion();
+        foreach (var seconds in new[] { 0.14f, 0.32f, 0.55f, 0.81f })
+        {
+            motion.Reset();
+            motion.TogglePin();
+            Run(seconds);
+            motion.TogglePin();
+            Run(1f);
+            Assert(motion.Finished && motion.Travel == 0f, "Early return left a jump back to close-up.");
+        }
+        motion.Reset();
+        var notifications = 0;
+        motion.PinnedChanged += () => notifications++;
+        void Run(float seconds, bool held = false)
+        {
+            for (var i = 0; i < (int)Math.Round(seconds * fps); ++i)
+                motion.Advance(held, 1f / fps);
+        }
+
+        motion.ExtendIfActive();
+        Run(5);
+        Assert(!motion.Requested && motion.Finished, "Players or break opened an inactive preview.");
+
+        motion.Begin();
+        Run(10, held: true);
+        Assert(motion.Progress == 1f && !motion.Pinned, "A stationary size drag timed out.");
+        motion.ExtendIfActive();
+        Run(3.4f);
+        Assert(motion.Progress == 1f, "Released slider lost its hold.");
+        Run(0.25f);
+        Assert(!motion.Requested && motion.Progress < 1f, "Slider release did not start the return countdown.");
+
+        motion.Begin();
+        Run(2, held: true);
+        Run(3);
+        motion.ExtendIfActive();
+        Run(3);
+        Assert(motion.Requested && !motion.Pinned, "Visible player change didn't extend preview.");
+        Run(2);
+        Assert(motion.Finished, "Extended preview stayed open.");
+
+        motion.Reset();
+        motion.Begin();
+        Run(2);
+        motion.DismissAutomatic();
+        Run(1);
+        Assert(motion.Finished, "Automatic preview persisted on entering the layout editor.");
+
+        motion.Reset();
+        motion.TogglePin();
+        motion.TogglePin();
+        Assert(!motion.Pinned && !motion.Requested && motion.Finished, "Cancel during load must clear the request.");
+        motion.Begin();
+        Run(1.6f);
+        motion.TogglePin();
+        motion.DismissAutomatic();
+        Run(30);
+        Assert(motion.Progress == 1f && motion.Pinned && motion.Requested, "Manual preview expired on settings change.");
+        motion.Begin();
+        Run(4, held: true);
+        Run(5);
+        Assert(motion.Pinned && motion.Progress == 1f, "Editing a placement cleared the pin.");
+        motion.TogglePin();
+        Run(0.2f);
+        Assert(!motion.Requested && motion.Progress < 1f && motion.Progress > 0f,
+            "Return button must start an animated exit immediately.");
+        motion.TogglePin();
+        Run(2);
+        Assert(motion.Pinned && motion.Progress == 1f, "Could not re-pin mid-return.");
+        motion.Reset();
+        Assert(!motion.Requested && !motion.Pinned && motion.Finished && notifications == 6,
+            "Menu exit left stale pin state or button notifications.");
+    }
+}
+
+static void RunPositionPreviewTest()
+{
+    static PositionStageMotion Cue(float progress, float exit = 0f) => new(progress, 0f, exit);
+
+    Assert(Cue(0.16f).RingIntensity(1f) > 0.9f && Cue(0.16f).RingIntensity(0f) == 0,
+        "The first pulse must start at the horizon.");
+    Assert(Cue(0.38f).RingIntensity(0f) > 0.9f && Cue(0.38f).RailIntensity > 0.85f,
+        "The pulse should reach the rails with the nearest outer ring.");
+    Assert(Cue(0.4f).RingOffset(0f, true) < Cue(0.4f).RingOffset(1f, true) &&
+        Cue(0.4f).RingOffset(0f, false) > Cue(0.4f).RingOffset(1f, false),
+        "Inner and outer rings should turn in opposite directions down the lane.");
+    Assert(Cue(0.43f).Pair(1f).Yaw > 90f && Cue(0.65f).Pair(1f).Yaw < 0f &&
+        Cue(0.43f).Rear(1f).Yaw > 0f && Cue(0.65f).Rear(1f).Yaw < -23f,
+        "The native banks must open and cross.");
+    Assert(Cue(0.65f, 1f).Pair(1f).Intensity < Cue(0.65f).Pair(1f).Intensity &&
+        Cue(0.65f, 1f).Pair(1f).Yaw > 60f, "Closing should fold the fan without a second hit.");
+    Assert(new PositionStageMotion(1f, 1f, 0f).Pair(0f).Yaw != Cue(1f).Pair(0f).Yaw,
+        "Lasers should drift while the HUD is held.");
+    for (var row = 0; row < 30; row++)
+    {
+        var depth = row / 29f;
+        Assert(Cue(0).RingIntensity(depth) == 0 && Cue(0).Pair(depth).Intensity == 0 &&
+            Cue(0).Rear(depth).Intensity == 0 && Cue(0).RailIntensity == 0 && Cue(0).HorizonIntensity == 0,
+            "A hidden scene must reset all lights.");
+        Assert(Cue(1f).RingOffset(depth, true) == 0 && Cue(1f).RingOffset(depth, false) == 0,
+            "Ring rotation must settle to its resting angle.");
+        for (var frame = 0; frame <= 100; frame++)
+        {
+            var p = frame / 100f;
+            var cue = new PositionStageMotion(p, 5f * p, 1f - p);
+            Assert(cue.RingIntensity(depth) is >= 0f and <= 1f && cue.HorizonIntensity is >= 0f and <= 1f &&
+                cue.RailIntensity is >= 0f and <= 1f && cue.Pair(depth).Intensity is >= 0f and <= 1f &&
+                cue.Rear(depth).Intensity is >= 0f and <= 1f, "Light intensity left its normal range.");
+        }
+    }
+    Assert(PositionPreviewMotion.ReturnDuration < PositionPreviewMotion.Duration, "Return should be faster than entry.");
+    Assert(PositionPreviewMotion.Exponential(0) == 0 && PositionPreviewMotion.Exponential(1) == 1 &&
+        PositionPreviewMotion.Exponential(0.5f) is > 0.85f and < 0.95f, "Preset easing should settle exponentially.");
+    foreach (var fps in new[] { 20, 30, 72, 90, 120, 144 })
+    {
+        var motion = new PositionPreviewMotion();
+        var step = 1f / fps;
+        // A cold load can complete after the user already chose a position.
+        motion.Begin();
+        var switches = 0;
+        void Advance(bool open)
+        {
+            var wasVisible = motion.ShowingStage;
+            motion.Advance(open, step);
+            Assert(motion.BackdropOpacity is >= 0f and <= 1f && motion.Travel is >= 0f and <= 1f,
+                "Transition overshot a boundary.");
+            if (wasVisible != motion.ShowingStage)
+            {
+                switches++;
+                Assert(motion.BackdropOpacity == 1f && Cue(motion.Progress).HudOpacity == 0f,
+                    "Scenery switched while the room was visible.");
+            }
+        }
+
+        for (var i = 0; i < fps * 2 && motion.Progress < 1f; i++)
+        {
+            var previous = motion.Travel;
+            Advance(false);
+            Assert(motion.Travel >= previous, "Overlay stepped backwards while entering.");
+            if (motion.Progress is >= 0.4f and <= 0.45f)
+                Assert(motion.Travel > 0.85f, "Overlay entry should ease out.");
+        }
+        Assert(switches == 1 && motion.Travel == 1f && motion.BackdropOpacity == 0f && motion.Progress == 1f,
+            "A quick selection must still show the full HUD.");
+        for (var i = 0; i < fps * 5; i++) Advance(true);
+        Assert(motion.ShowingStage && motion.Progress == 1f, "The HUD timed out under an open dropdown.");
+
+        var frames = 0;
+        while (motion.Progress == 1f && frames < 5 * fps)
+        {
+            Advance(false);
+            frames++;
+        }
+        Assert(Math.Abs(frames * step - 3.5f) <= step + 0.0001f, "The hold should be 3.5 seconds after dismissal.");
+        for (var i = 0; i < fps / 4; i++) Advance(false);
+        Assert(motion.Travel < 0.2f && motion.Progress > 0f && motion.ExitBlend == 1f,
+            "The overlay should ease back to the close-up before the switch.");
+        var returning = motion.Travel;
+        motion.Begin();
+        Advance(true);
+        Assert(motion.Travel > returning && motion.Travel - returning < 0.30f &&
+            motion.ExitBlend is > 0 and < 1, "Reopening jumped to a different pose.");
+        for (var i = 0; i < fps * 6; i++) Advance(false);
+        Assert(switches == 2 && motion.Finished && motion.Travel == 0 && motion.BackdropOpacity == 0,
+            "Preview did not uncover the lobby.");
+        motion.Reset();
+        motion.Begin();
+        for (var i = 0; i < fps / 5; i++) Advance(true);
+        Assert(motion.BackdropOpacity > 0f, "Missing lobby fade.");
+        motion.Reset();
+        Assert(motion.Finished && motion.Elapsed == 0 && motion.ExitBlend == 0 && motion.BackdropOpacity == 0,
+            "Cancelled preview left the room dimmed.");
+    }
+}
+
+static void RunAnchoredLayoutTest()
+{
+    for (var i = 0; i < 5; i++)
+    {
+        var previous = 0f;
+        for (var frame = 0; frame <= 120; frame++)
+        {
+            var opacity = OverlayRowMotion.Entrance(frame / 120f, i, 5);
+            Assert(opacity >= previous - 0.00001f && opacity <= 1.00001f, "Intro overshoot or reversal.");
+            previous = opacity;
+        }
+        Assert(previous == 1f && OverlayRowMotion.Entrance(0f, i, 5) == 0f, "Intro endpoints.");
+    }
+    var config = new OverlayConfig();
+    Assert(config.DisplayMode == "Automatic" && config.VisiblePlayerCount == 2 &&
+        config.ExpandedVisiblePlayerCount == 4, "The default overlay must grow from two to four players.");
+    for (var count = 1; count <= 5; count++)
+    for (var local = 0; local < count; local++)
+    for (var a = 0; a <= 5; a++)
+    for (var b = 0; b <= 5; b++)
+    {
+        var rows = Enumerable.Range(0, count).Select(i => new OverlayRowViewModel { Rank = i + 1, IsLocalPlayer = local == i }).ToList();
+        var compact = new OverlayRowWindow(rows, a);
+        var full = new OverlayRowWindow(rows, b);
+        var motion = new OverlayRowMotion();
+        motion.Advance(compact, 0);
+        motion.Advance(full, 0.1);
+        var mid = motion.Count;
+        if (compact.Count != full.Count)
+            Assert(mid > Math.Min(compact.Count, full.Count) && mid < Math.Max(compact.Count, full.Count), "Row count snapped.");
+        motion.Advance(compact, 0);
+        Assert(Math.Abs(mid - motion.Count) < 0.0001f, "Reversing a count change jumped.");
+        motion.Advance(compact, 0.5);
+        Assert(motion.Count == compact.Count && motion.Above == compact.Above, "Interrupted count didn't settle.");
+        motion.Advance(full, 0.5);
+        Assert(motion.Count == full.Count && motion.Above == full.Above, "Count transition did not finish.");
+        if (compact.Count > 0)
+            Assert(compact.RowOffset(compact.Start, full, 0) == compact.Count / 2, "Gameplay grid moved with player rank.");
+        if (full.Count > 0)
+            Assert(compact.RowOffset(full.Start, full, 1) == full.Count / 2, "Break grid moved with player rank.");
+        Assert(compact.Count == Math.Min(a, count) && full.Count == Math.Min(b, count), "Player count mismatch.");
+        Assert(compact.Contains(local) == (a > 0) && full.Contains(local) == (b > 0), "Window lost local player.");
+        for (int frame = 0; frame <= 20; frame++)
+        {
+            float progress = frame / 20f;
+            if (compact.Above == compact.Count / 2 && full.Above == full.Count / 2)
+                Assert(compact.RowOffset(local, full, progress) == 0, "A centered local row moved during a break.");
+            Assert(compact.Slide(local, full, progress) == 0, "Local row must stay anchored at every frame.");
+            for (var i = 0; i < count; i++)
+            {
+                var alpha = compact.Opacity(i, full, progress);
+                var slide = compact.Slide(i, full, progress);
+                Assert(Math.Abs(slide - full.Slide(i, compact, 1 - progress)) < 1e-5, "Slide must reverse along the same path.");
+                Assert(Math.Abs(alpha - full.Opacity(i, compact, 1 - progress)) < 1e-5, "Opacity must reverse along the same path.");
+                Assert(alpha >= 0 && alpha <= 1 && slide <= 0, "Invalid row motion.");
+                if (frame == 0) Assert(alpha == (compact.Contains(i) ? 1 : 0), "Incorrect initial row visibility.");
+                if (frame == 20) Assert(alpha == (full.Contains(i) ? 1 : 0), "Incorrect final row visibility.");
+                if (compact.Contains(i) == full.Contains(i))
+                    Assert(slide == 0 && alpha == (compact.Contains(i) ? 1 : 0), "Shared rows moved or faded.");
+                else if (frame == 10 && i != local)
+                    Assert(slide < 0 && alpha == .5f, "New rows must slide in from the left with the fade.");
+            }
+        }
+    }
+
+    var machine = new OverlayStateMachine(config);
+    machine.StartSession(BuildCache(), "local");
+    var state = new BeatmapRunState { CurrentModifiedScore = 500000, ScoredNotes = 100, SongProgressRatio = 0.3 };
+    config.DisplayMode = "Always expanded";
+    Assert(machine.Update(state).ViewModel.Mode == OverlayMode.Expanded, "Fixed expanded view must ignore gameplay.");
+    config.DisplayMode = "Always compact";
+    state.IsPaused = state.IsInPlannedBreak = state.IsReplayMode = true;
+    Assert(machine.Update(state).ViewModel.Mode == OverlayMode.Collapsed, "Fixed compact view must survive pause, break and replay.");
+    Assert(config.AlwaysCompact, "Replay must preserve compact preference.");
+
+    var root = CreateTestRoot();
+    Directory.CreateDirectory(root);
+    var manager = new ConfigManager(root);
+    File.WriteAllText(manager.ConfigPath, """{"ScaleSemanticsVersion":2,"InGameOverlayScale":1.25,"CollapsedPlayerRowScale":1.2,"ExpandedPlayerRowScale":2}""");
+    Assert(manager.LoadOrCreate().InGameOverlayScale == 1.5 && manager.LoadOrCreate().InGameOverlayScale == 1.5,
+        "Merge legacy gameplay scale exactly once.");
+    foreach (var (count, fixedView, expanded) in new[] { (3, false, 4), (0, false, 0), (3, true, 3) })
+    {
+        File.WriteAllText(manager.ConfigPath, JsonConvert.SerializeObject(new
+        {
+            VisiblePlayerCount = count, AlwaysExpand = fixedView, ScaleSemanticsVersion = 2,
+            InGameOverlayScale = 1.25, DesktopOverlayScale = 0.75, EnableDesktopOverlay = true,
+            PositionPreset = "BelowCombo", LeaderboardSource = "ScoreSaber",
+            CollapsedShowNames = false, ExpandedShowNames = true, CollapsedShowScore = true,
+            ShowBigRank = true, DynamicPpScore = true, PreviewExpanded = true
+        }));
+        for (var load = 0; load < 2; load++)
+        {
+            var migrated = manager.LoadOrCreate();
+            Assert(migrated.VisiblePlayerCount == count && migrated.ExpandedVisiblePlayerCount == expanded &&
+                migrated.AlwaysExpand == fixedView && !migrated.PreviewExpanded &&
+                migrated.InGameOverlayScale == 1.25 && migrated.DesktopOverlayScale == 0.75 &&
+                migrated.EnableDesktopOverlay && migrated.PositionPreset == "BelowCombo" &&
+                migrated.LeaderboardSource == "ScoreSaber" && migrated.ScoreSaberRealmId == 1 &&
+                !migrated.CollapsedShowNames && migrated.ExpandedShowNames && migrated.CollapsedShowScore,
+                $"Legacy settings changed on load {load + 1} for {count} players, fixed={fixedView}.");
+        }
+        var saved = File.ReadAllText(manager.ConfigPath);
+        Assert(!saved.Contains("BigRank") && !saved.Contains("DynamicPpScore"), "Retired settings persisted.");
+    }
+    File.WriteAllText(manager.ConfigPath, "{\"AlwaysExpand\":true,\"VisiblePlayerCount\":3}");
+    var old = manager.LoadOrCreate();
+    Assert(old.AlwaysExpand && old.ExpandedVisiblePlayerCount == 3, "Legacy fixed layout size lost.");
+    old.DisplayMode = "Always compact";
+    old.PreviewExpanded = true;
+    old.ExpandedVisiblePlayerCount = 4;
+    manager.Save(old);
+    var restored = manager.LoadOrCreate();
+    Assert(restored.AlwaysCompact && restored.ExpandedVisiblePlayerCount == 4 && !restored.PreviewExpanded,
+        "Saved settings must survive reload without persisting a demo frame.");
+}
+
+static void RunPreviewRatingRetentionTest()
+{
+    var cache = new LeaderboardSessionCache("abc", "ExpertPlus", "Standard");
+    cache.ApplyPage(BuildPageResponse(1, 10, 20, 1, 10, true));
+    cache.ApplyDifficultyRatings(11.506705, null, null, null, null);
+    cache.ApplyPage(BuildPageResponse(2, 10, 20, 11, 20, true));
+    Assert(cache.StarRating == 11.506705, "Loading another page must preserve BeatLeader map stars.");
+}
+
 static void RunOverlayExpansionTransitionTest()
 {
     foreach (var fps in new[] { 30, 60, 90, 120, 144 })
     {
         var animation = new OverlayExpansionTransition();
         var frames = (int)Math.Ceiling(OverlayExpansionTransition.DurationSeconds * fps);
-        for (var frame = 0; frame < frames; frame++) animation.Advance(1d, 1d / fps);
+        for (var frame = 0; frame < frames; frame++) animation.Advance(1d, 1d / fps, 5);
         Assert(animation.Value == 1d, $"Expansion must finish at {fps}fps.");
-        for (var frame = 0; frame < frames; frame++) animation.Advance(0d, 1d / fps);
+        for (var frame = 0; frame < frames; frame++) animation.Advance(0d, 1d / fps, 5);
         Assert(animation.Value == 0d, $"Collapse must finish at {fps}fps.");
     }
+
+    var wave = new OverlayExpansionTransition();
+    wave.Advance(1, .012, 5);
+    Assert(wave.RowProgress(0) > 0 && wave.RowProgress(1) == 0, "Only the top row starts in the first 16 ms.");
+    wave.Advance(1, .012, 5);
+    Assert(wave.RowProgress(0) > wave.RowProgress(1) && wave.RowProgress(1) > 0 && wave.RowProgress(2) == 0, "Wave order mismatch.");
+    var beforeReverse = wave.RowProgress(0);
+    wave.Advance(0, 0, 5);
+    Assert(wave.RowProgress(0) == beforeReverse, "An interrupted wave must not jump.");
+    wave.Reset(1);
+    wave.Advance(0, .012, 5);
+    Assert(wave.RowProgress(4) < 1 && wave.RowProgress(3) == 1, "Exit wave must start from the bottom.");
+    wave.Reset(0);
+    Assert(Enumerable.Range(0, 5).All(i => wave.RowProgress(i) == 0), "Instant tab switch must clear every row.");
 
     var opening = new OverlayExpansionTransition();
     var closing = new OverlayExpansionTransition();
     closing.Reset(1d);
-    var halfOpen = opening.Advance(1d, 0.12d);
-    var halfClosed = closing.Advance(0d, 0.12d);
-    Assert(halfOpen > 0.9d && halfOpen < 1d, "Exponential motion should travel quickly and settle near the endpoint.");
+    var halfOpen = opening.Advance(1d, OverlayExpansionTransition.DurationSeconds / 2);
+    var halfClosed = closing.Advance(0d, OverlayExpansionTransition.DurationSeconds / 2);
+    Assert(halfOpen > .9d && halfOpen < 1d, "BeatLeader-style motion must settle quickly.");
     Assert(Math.Abs(halfOpen + halfClosed - 1d) < 0.000001d, "Opening and closing should have matching ease-out motion.");
     Assert(opening.Advance(0d, 0d) == halfOpen, "Reversing must preserve the current position without a jump.");
     Assert(opening.Advance(0d, 0.04d) < halfOpen, "Reversal should move toward the new target immediately.");
-    opening.Advance(0d, 0.24d);
+    opening.Advance(0d, OverlayExpansionTransition.DurationSeconds);
     Assert(!OverlayExpansionTransition.IsInProgress(opening.Value, 0d), "Collapse should settle exactly.");
     opening.Reset(1d);
-    Assert(opening.Advance(1d, 0.01d) == 1d, "Replay's immediate expanded reset should remain stable.");
+    Assert(opening.Advance(1d, 0.01d) == 1d, "Immediate expanded reset should remain stable.");
 
     // Exhaust the six-column visibility combinations; disabled settings must not
     // manufacture space, and equal settings must produce identical geometry.
@@ -1161,8 +1968,8 @@ static void RunOverlayExpansionTransitionTest()
     Assert(OverlayContentLayout.InterpolatePosition(double.NaN, 0.4d, 0d) == 0.4d, "Incoming fields should reveal at their column position.");
     Assert(OverlayContentLayout.FieldOpacity(true, true, 0.5d) == 1d, "Shared values must stay visible.");
     Assert(OverlayContentLayout.FieldOpacity(false, true, 0d) == 0d, "Incoming values must start hidden.");
-    Assert(OverlayContentLayout.FieldOpacity(true, false, 0.45d) == 0d, "Removed values should clear before closing the gap.");
-    Assert(OverlayContentLayout.Reveal(0.15d) == 0d && OverlayContentLayout.Reveal(1d) == 1d, "The swipe should start after the short lead-in and uncover everything.");
+    Assert(OverlayContentLayout.FieldOpacity(true, false, 1d) == 0d, "Removed values must disappear.");
+    Assert(OverlayContentLayout.FieldOpacity(false, true, 0.5d) == .5d, "Incoming values must follow their row.");
 }
 
 static void RunOverlayMissingVisibleRankRefreshesFetchedPageTest()
@@ -1239,9 +2046,9 @@ static void RunRankedAlwaysDisplaysPpTest()
 static void RunBeatLeaderPpRowsPromoteRankedDisplayTest()
 {
     var cache = BuildBeatLeaderPpRowsWithFalseRankedFlag();
+    cache.Curve = PpCurve.ParseBeatLeader("""{"points":[[0,0],[1,500]]}""");
     var stateMachine = new OverlayStateMachine(new OverlayConfig
     {
-        DynamicPpScore = true,
         ExpandedShowPp = true,
         ExpandedShowScore = false,
         PreviewExpanded = true,
@@ -1267,6 +2074,7 @@ static void RunBeatLeaderPpRowsPromoteRankedDisplayTest()
 static void RunRankedPpComparisonDoesNotUnderrankAfterEarlyGateTest()
 {
     var cache = BuildRankedPpComparisonCache();
+    cache.Curve = PpCurve.ParseBeatLeader("""{"points":[[0,0],[0.95,550],[1,800]]}""");
     var runState = new BeatmapRunState
     {
         CurrentModifiedScore = 900000,
@@ -1279,14 +2087,15 @@ static void RunRankedPpComparisonDoesNotUnderrankAfterEarlyGateTest()
     var projection = new ProjectionEngine().Project(runState, cache, useRawPpRank: true);
     Assert(projection.ProjectedPp is >= 545 and <= 555, $"Expected projected PP around 550, got {projection.ProjectedPp}.");
     Assert(projection.RankingPp == projection.ProjectedPp, "After the early gate, ranked comparison should use the same PP shown to the player.");
-    Assert(projection.ProjectedRank == 2, $"550pp should not rank below 250pp rows, got rank {projection.ProjectedRank}.");
+    // 550pp ties row 2 exactly, so it ranks just below that earlier score but still above the 250pp rows.
+    Assert(projection.ProjectedRank == 3, $"Tied 550pp should rank just below the existing 550pp score, got rank {projection.ProjectedRank}.");
 
     var stateMachine = new OverlayStateMachine(new OverlayConfig { UseRawPpRank = true });
     stateMachine.StartSession(cache, "local");
     _ = stateMachine.Update(runState);
     var update = stateMachine.Update(runState);
     var localRow = update.ViewModel.Rows.FirstOrDefault(row => row.IsLocalPlayer);
-    Assert(localRow?.ValueText == "550.0pp", $"Expected displayed PP to match ranked comparison PP, got {localRow?.ValueText}.");
+    Assert(localRow?.ValueText == "550.00pp", $"Expected displayed PP to match ranked comparison PP, got {localRow?.ValueText}.");
 }
 
 static void RunBeatLeaderCurveUsesFetchedRatingsTest()
@@ -1318,6 +2127,7 @@ static void RunBeatLeaderCurveUsesFetchedRatingsTest()
         passRating: 10.316791,
         accRating: 10.143687,
         techRating: 3.6494896);
+    cache.Curve = PpCurve.ParseBeatLeader("""{"points":[[0,0],[0.9629,536],[1,800]]}""");
 
     var projection = new ProjectionEngine().Project(
         new BeatmapRunState
@@ -1362,6 +2172,7 @@ static void RunRankedGapProtectionTest()
 static void RunKnownRankSegmentProjectionTest()
 {
     var cache = BuildRankedCacheWithKnownLaterPage();
+    cache.Curve = PpCurve.ParseBeatLeader("""{"points":[[0,0],[0.965,350],[1,800]]}""");
     var runState = new BeatmapRunState
     {
         CurrentModifiedScore = 900000,
@@ -2388,9 +3199,14 @@ static void Assert(bool condition, string message)
 
 internal sealed class FakeHttpMessageHandler : HttpMessageHandler
 {
-    private readonly Func<HttpRequestMessage, HttpResponseMessage> responder;
+    private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder;
 
     public FakeHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+        : this((request, _) => Task.FromResult(responder(request)))
+    {
+    }
+
+    public FakeHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder)
     {
         this.responder = responder;
     }
@@ -2410,7 +3226,7 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
             RequestUris.Add(request.RequestUri);
         }
 
-        return Task.FromResult(responder(request));
+        return responder(request, cancellationToken);
     }
 }
 
@@ -2499,6 +3315,14 @@ internal sealed class FakeBeatLeaderApiClient : IBeatLeaderApiClient
             ? BeatLeaderApiResult<BeatLeaderScoreDto>.Failure(HttpStatusCode.NotFound, "missing pb")
             : BeatLeaderApiResult<BeatLeaderScoreDto>.Success(PlayerBest, HttpStatusCode.OK));
     }
+}
+
+internal sealed class DiagnosticTestLogger : IOverlayLogger
+{
+    public List<string> Events { get; } = new();
+    public void Info(string eventName, string message) => Events.Add(eventName);
+    public void Warn(string eventName, string message) => Events.Add(eventName);
+    public void Error(string eventName, string message) => Events.Add(eventName);
 }
 
 internal sealed class NullOverlayLogger : IOverlayLogger

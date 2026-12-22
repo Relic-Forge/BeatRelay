@@ -15,15 +15,14 @@ namespace BeatRelay.Sessions;
 public sealed class BeatLeaderOverlaySessionManager
 {
     private const int DefaultPageSize = 10;
+    internal const int ScoreSaberPageSize = 100;
+    private int SessionPageSize => apiClient.SourceName == "ScoreSaber" ? ScoreSaberPageSize : DefaultPageSize;
     private const int BeatLeaderScanPageSize = 100;
-    private const double RankedScanPpGapRatio = 0.04d;
-    private const double RankedScanMinPpGap = 3d;
-    private const double RankedScanMaxPpGap = 15d;
-    private const double ScoreScanCloseEnoughRatio = 0.005d;
 
     private readonly IBeatLeaderApiClient apiClient;
     private readonly OverlayStateMachine stateMachine;
     private readonly IOverlayLogger logger;
+    private readonly bool verbose;
     private readonly object pageFetchSync = new();
     private readonly HashSet<string> pagesInFlight = new();
     private readonly HashSet<int> scannedRankPages = new();
@@ -36,20 +35,27 @@ public sealed class BeatLeaderOverlaySessionManager
     private LeaderboardSessionCache? retainedCache;
     private string activeCacheKey = string.Empty;
     private string retainedCacheKey = string.Empty;
-    private DifficultyRatingSnapshot? normalDifficultyRatings;
-    private DifficultyRatingSnapshot? failedNoFailDifficultyRatings;
+    private double normalNegativeMultiplier = 1d;
     private bool failedNoFailRatingsApplied;
+
+    private readonly PpCurveCache? curves;
+    private readonly Func<int>? selectedRealm;
 
     public IBeatLeaderApiClient ApiClient => apiClient;
 
     public BeatLeaderOverlaySessionManager(
         IBeatLeaderApiClient apiClient,
         OverlayStateMachine stateMachine,
-        IOverlayLogger logger)
+        IOverlayLogger logger,
+        PpCurveCache? curves = null,
+        Func<int>? selectedRealm = null)
     {
+        this.curves = curves;
+        this.selectedRealm = selectedRealm;
         this.apiClient = apiClient ?? throw new ArgumentNullException(nameof(apiClient));
         this.stateMachine = stateMachine ?? throw new ArgumentNullException(nameof(stateMachine));
         this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        verbose = ConfigurableOverlayLogger.IsVerbose(logger);
     }
 
     public async Task<OverlaySessionStartResult> StartAsync(
@@ -63,11 +69,11 @@ public sealed class BeatLeaderOverlaySessionManager
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        var nextCacheKey = BuildSessionCacheKey(beatmap, apiClient.SourceName);
+        var nextCacheKey = BuildSessionCacheKey(beatmap, apiClient.SourceName)
+            + (apiClient.SourceName == "ScoreSaber" ? ":" + selectedRealm?.Invoke() : "")
+            + ":" + string.Join(",", beatmap.ActiveModifiers.OrderBy(m => m));
         End();
         var generation = sessionGeneration;
-        normalDifficultyRatings = null;
-        failedNoFailDifficultyRatings = null;
         failedNoFailRatingsApplied = false;
         var reusableCache = retainedCache != null
             && string.Equals(retainedCacheKey, nextCacheKey, StringComparison.OrdinalIgnoreCase)
@@ -85,7 +91,8 @@ public sealed class BeatLeaderOverlaySessionManager
         if (reusableCache != null)
         {
             sessionCache = reusableCache;
-            logger.Info("session_cache_reused", $"Reused cached {apiClient.SourceName} leaderboard data for {beatmap.Hash}/{beatmap.Difficulty}/{beatmap.Mode}.");
+            if (verbose)
+                logger.Info("session_cache_reused", $"Reused cached {apiClient.SourceName} leaderboard data for {beatmap.Hash}/{beatmap.Difficulty}/{beatmap.Mode}.");
         }
         else
         {
@@ -94,7 +101,7 @@ public sealed class BeatLeaderOverlaySessionManager
                 beatmap.Difficulty,
                 beatmap.Mode,
                 page: 1,
-                count: DefaultPageSize,
+                count: SessionPageSize,
                 cancellationToken).ConfigureAwait(true);
 
             EnsureCurrentSession(generation, cancellationToken);
@@ -128,21 +135,47 @@ public sealed class BeatLeaderOverlaySessionManager
         }
 
         EnsureCurrentSession(generation, cancellationToken);
-        await TryLoadDifficultyRatingsAsync(beatmap, sessionCache, cancellationToken).ConfigureAwait(true);
+        Task<PpCurve?>? RequestCurve() => curves != null && sessionCache.SupportsPp
+            ? curves.GetAsync(sessionCache.LeaderboardId, sessionCache.RealmId,
+                string.Join(",", BeatLeaderModifierPolicy.GetDisplayModifiers(beatmap.ActiveModifiers, false).OrderBy(m => m)),
+                cancellationToken)
+            : null;
+        var curveTask = RequestCurve();
+        if (!IsScoreSaberCache(sessionCache))
+            await TryLoadDifficultyRatingsAsync(beatmap, sessionCache, cancellationToken).ConfigureAwait(true);
         EnsureCurrentSession(generation, cancellationToken);
-        if (firstPageValue != null)
+        if (firstPageValue != null && !IsScoreSaberCache(sessionCache))
         {
             TryApplyLeaderboardContainerScoreModifiers(firstPageValue.Container, beatmap.ActiveModifiers, sessionCache, includeNoFailPenalty: false);
+            if (firstPageValue.Container != null && firstPageValue.Container.TryResolveScoreModifierMultipliers(
+                new[] { "NF" }, out _, out var nfMultiplier))
+                sessionCache.BeatLeaderNoFailPenalty = 1d - nfMultiplier;
         }
+        normalNegativeMultiplier = sessionCache.NegativeScoreModifierMultiplier;
         TryApplyScoreSaberScoreModifiers(sessionCache, beatmap.ActiveModifiers, includeNoFailPenalty: false);
 
         var resolvedPlayerId = beatmap.IsReplayMode || string.IsNullOrWhiteSpace(playerId) ? null : playerId!.Trim();
-        if (!string.IsNullOrWhiteSpace(resolvedPlayerId))
+        if (!string.IsNullOrWhiteSpace(resolvedPlayerId) &&
+            !(IsScoreSaberCache(sessionCache) && sessionCache.ScoresByRank.Values.Any(row =>
+                string.Equals(row.PlayerId, resolvedPlayerId, StringComparison.OrdinalIgnoreCase))))
         {
             await TryLoadPlayerBestPageAsync(beatmap, resolvedPlayerId!, cancellationToken).ConfigureAwait(true);
         }
 
         EnsureCurrentSession(generation, cancellationToken);
+        curveTask ??= RequestCurve();
+        if (curveTask != null)
+        {
+            var curve = await curveTask.ConfigureAwait(true);
+            EnsureCurrentSession(generation, cancellationToken);
+            sessionCache.Curve = curve;
+            if (curve == null)
+            {
+                logger.Warn("curve_unavailable", $"No PP curve for {sessionCache.SourceName} {sessionCache.LeaderboardId}.");
+                if (sessionCache.RankByPp)
+                    return OverlaySessionStartResult.NotStarted("BeatLeader PP unavailable for this map");
+            }
+        }
         if (beatmap.IsReplayMode)
         {
             stateMachine.StartReplaySession(sessionCache);
@@ -151,29 +184,25 @@ public sealed class BeatLeaderOverlaySessionManager
         {
             stateMachine.StartSession(sessionCache, resolvedPlayerId);
         }
-        logger.Info("session_started", $"Started {sessionCache.SourceName} {beatmap.Hash}/{beatmap.Difficulty}/{beatmap.Mode}; pages={sessionCache.FetchedPages.Count}.");
+        if (verbose)
+            logger.Info("session_started", $"Started {sessionCache.SourceName} {beatmap.Hash}/{beatmap.Difficulty}/{beatmap.Mode}; pages={sessionCache.FetchedPages.Count}.");
         return OverlaySessionStartResult.Started(sessionCache);
     }
 
-    public OverlayUpdateResult Update(BeatmapRunState runState)
+    public OverlayUpdateResult Update(BeatmapRunState runState, bool fetchOnly = false)
     {
         ApplyRuntimeDifficultyRatings(runState);
-        var update = stateMachine.Update(runState);
+        var update = stateMachine.Update(runState, fetchOnly);
         if (!update.ForcePageRefresh
-            && TryResolveBackgroundScanPage(runState, update.Projection, out var scanPage))
+            && TryResolveBackgroundScanPage(runState, update.Projection, out var scanPage, out var broadScan))
         {
             return update.WithPageFetch(
                 scanPage,
-                fetchPageSize: BeatLeaderScanPageSize,
-                mergeFetchedPageAsScan: true);
+                fetchPageSize: broadScan ? BeatLeaderScanPageSize : (cache?.ItemsPerPage ?? SessionPageSize),
+                mergeFetchedPageAsScan: broadScan);
         }
 
         return update;
-    }
-
-    public void SetRuntimeAlwaysExpand(bool enabled)
-    {
-        stateMachine.SetRuntimeAlwaysExpand(enabled);
     }
 
     public async Task<bool> TryFetchSuggestedPageAsync(OverlayUpdateResult updateResult, CancellationToken cancellationToken)
@@ -192,7 +221,7 @@ public sealed class BeatLeaderOverlaySessionManager
             updateResult.PageToFetch.Value,
             cancellationToken,
             updateResult.ForcePageRefresh,
-            updateResult.FetchPageSize.GetValueOrDefault(DefaultPageSize),
+            updateResult.FetchPageSize ?? cache.ItemsPerPage,
             updateResult.MergeFetchedPageAsScan).ConfigureAwait(true);
     }
 
@@ -201,13 +230,13 @@ public sealed class BeatLeaderOverlaySessionManager
         Interlocked.Increment(ref sessionGeneration);
         if (cache != null)
         {
+            if (failedNoFailRatingsApplied && !IsScoreSaberCache(cache))
+                cache.ApplyScoreModifierMultipliers(cache.PositiveScoreModifierMultiplier, normalNegativeMultiplier);
             retainedCache = cache;
             retainedCacheKey = activeCacheKey;
         }
         cache = null;
         activeCacheKey = string.Empty;
-        normalDifficultyRatings = null;
-        failedNoFailDifficultyRatings = null;
         failedNoFailRatingsApplied = false;
         lock (pageFetchSync)
         {
@@ -256,7 +285,7 @@ public sealed class BeatLeaderOverlaySessionManager
         var page = cache.GetPageForRank(centerRank);
         if (page > 1 && !cache.FetchedPages.Contains(page))
         {
-            await TryFetchPageAsync(page, cancellationToken).ConfigureAwait(true);
+            await TryFetchPageAsync(page, cancellationToken, count: cache.ItemsPerPage).ConfigureAwait(true);
         }
 
     }
@@ -341,12 +370,14 @@ public sealed class BeatLeaderOverlaySessionManager
                         scannedRankPages.Add(page);
                     }
 
-                    logger.Info("session_scan_page_fetched", $"Scanned leaderboard page {page} at {count} rows.");
+                    if (verbose)
+                        logger.Info("session_scan_page_fetched", $"Scanned leaderboard page {page} at {count} rows.");
                 }
                 else
                 {
                     sessionCache.ApplyPage(result.Value);
-                    logger.Info("session_page_fetched", $"Fetched leaderboard page {page}.");
+                    if (verbose)
+                        logger.Info("session_page_fetched", $"Fetched leaderboard page {page}.");
                 }
 
                 return true;
@@ -371,309 +402,105 @@ public sealed class BeatLeaderOverlaySessionManager
     {
         lock (pageFetchSync)
         {
-            failedPageRetryAfterUtc[fetchKey] = DateTimeOffset.UtcNow.AddSeconds(IsScoreSaberCache(cache) ? 20 : 8);
+            failedPageRetryAfterUtc[fetchKey] = DateTimeOffset.UtcNow.AddSeconds(IsScoreSaberCache(cache) ? 3 : 8);
         }
     }
 
     private bool TryResolveBackgroundScanPage(
         BeatmapRunState runState,
         ProjectionResult? projection,
-        out int page)
+        out int page,
+        out bool broadScan)
     {
         page = 0;
+        broadScan = false;
         var sessionCache = cache;
-        if (sessionCache == null
-            || projection == null
-            || !projection.HasProjection
-            || !projection.ProjectedRank.HasValue
+        if (sessionCache == null || projection?.ProjectedRank == null || projection.ExactRankCovered
             || sessionCache.TotalScores <= sessionCache.ItemsPerPage
-            || !string.Equals(sessionCache.SourceName, "BeatLeader", StringComparison.OrdinalIgnoreCase))
+            || (!runState.IsReplayMode && runState.SongProgressRatio < 0.04 && runState.ScoredNotes < 20))
         {
             return false;
         }
 
-        var progressGatePassed = runState.SongProgressRatio >= 0.04 || runState.ScoredNotes >= 20;
-        if (!progressGatePassed || projection.ExactRankCovered || HasCloseKnownAbove(sessionCache, projection))
+        // Recompute both bounds on each update. A seek can reverse the search,
+        // and a tiny score difference can span thousands of tied ranks.
+        var first = projection.ProjectedRank.Value;
+        // An isolated last score can establish last place without providing
+        // the opponents immediately above it. Fill that gap from the end.
+        if (first == sessionCache.TotalScores + 1 && !IsScoreSaberCache(sessionCache))
+        {
+            first = Math.Max(1, sessionCache.TotalScores - 1);
+        }
+        var last = sessionCache.LastMissingRankBeforeNextRow(first);
+        if (last < first)
         {
             return false;
         }
 
-        var totalScanPages = GetScanPageForRank(sessionCache.TotalScores);
-        if (totalScanPages <= 0)
+        broadScan = !IsScoreSaberCache(sessionCache);
+        var size = broadScan ? BeatLeaderScanPageSize : sessionCache.ItemsPerPage;
+        var lowerPage = (first - 1) / size + 1;
+        var upperPage = (last - 1) / size + 1;
+        page = lowerPage + (upperPage - lowerPage) / 2;
+        if (broadScan && runState.IsFailedWithNoFail)
         {
-            return false;
+            // Failed runs cluster at the bottom on both BeatLeader boards.
+            // Probe from that end first, doubling the distance until bounded.
+            var rowsBelow = sessionCache.TotalScores - last;
+            page = Math.Max(page, upperPage - Math.Max(0, rowsBelow / size - 1));
         }
-
-        var lowerPage = 1;
-        var upperPage = totalScanPages;
-        var highestPageAboveProjection = 0;
-        var sawScannedPage = false;
-        foreach (var scannedPage in GetScannedRankPagesSnapshot().OrderBy(value => value))
+        else if (broadScan && upperPage > lowerPage &&
+                 TryEstimateScanRank(sessionCache, projection, first, last, out var estimate))
         {
-            if (scannedPage < 1 || scannedPage > totalScanPages || !HasScanPageCoverage(sessionCache, scannedPage))
-            {
-                continue;
-            }
-
-            sawScannedPage = true;
-            var relation = ResolveScanPageRelation(sessionCache, projection, scannedPage);
-            switch (relation)
-            {
-                case ScanPageRelation.ContainsProjection:
-                    return false;
-                case ScanPageRelation.ProjectionBelowPage:
-                    lowerPage = Math.Max(lowerPage, scannedPage + 1);
-                    highestPageAboveProjection = Math.Max(highestPageAboveProjection, scannedPage);
-                    break;
-                case ScanPageRelation.ProjectionAbovePage:
-                    upperPage = Math.Min(upperPage, scannedPage - 1);
-                    break;
-            }
+            // Only choose a probe here. Actual leaderboard rows still decide rank.
+            // Bound the probe on skewed curves. With no lower score sample,
+            // avoid pushing a nearby estimate far down a very large board.
+            var inset = (upperPage - lowerPage) / 4;
+            var minPage = last == sessionCache.TotalScores ? lowerPage : lowerPage + inset;
+            page = Math.Max(minPage, Math.Min(upperPage - inset, (estimate - 1) / size + 1));
         }
-
-        if (!sawScannedPage)
+        else if (broadScan && last == sessionCache.TotalScores)
         {
-            return TryFindUnscannedScanPage(sessionCache, 1, totalScanPages, 1, out page);
+            page = Math.Min(upperPage, Math.Max(lowerPage, (lowerPage - 1) * 2));
         }
-
-        if (lowerPage > upperPage)
-        {
-            return false;
-        }
-
-        var candidate = upperPage < totalScanPages
-            ? lowerPage + ((upperPage - lowerPage) / 2)
-            : Math.Min(totalScanPages, Math.Max(lowerPage, Math.Max(1, highestPageAboveProjection) * 2));
-        return TryFindUnscannedScanPage(sessionCache, lowerPage, upperPage, candidate, out page);
-    }
-
-    private IReadOnlyList<int> GetScannedRankPagesSnapshot()
-    {
         lock (pageFetchSync)
         {
-            return scannedRankPages.ToList();
+            var key = BuildFetchKey(page, size, broadScan);
+            return !(broadScan ? scannedRankPages.Contains(page) : sessionCache.FetchedPages.Contains(page))
+                && !(failedPageRetryAfterUtc.TryGetValue(key, out var retry) && DateTimeOffset.UtcNow < retry);
         }
+    }
+
+    private static bool TryEstimateScanRank(LeaderboardSessionCache session, ProjectionResult projection,
+        int first, int last, out int estimate)
+    {
+        estimate = 0;
+        var rows = session.ScoresByRank;
+        if (!rows.TryGetValue(first - 1, out var above)) return false;
+        var byPp = projection.RankingPp.HasValue;
+        double Value(BeatLeaderScoreRow row) => byPp ? row.Pp.GetValueOrDefault() : row.ModifiedScore;
+        var target = projection.RankingPp ?? projection.ProjectedFinalScore.GetValueOrDefault();
+        if (!rows.TryGetValue(last + 1, out var below))
+        {
+            // No lower bound yet. Only extrapolate from a full page on big boards.
+            // Keep the nearby search for small losses and flat or sparse samples.
+            if (last < 2000 || !rows.TryGetValue(first - BeatLeaderScanPageSize, out var prior))
+                return false;
+            below = above;
+            above = prior;
+        }
+        var high = Value(above);
+        var low = Value(below);
+        if (high <= low || (byPp && low <= 0)) return false;
+        var predicted = above.Rank + (below.Rank - above.Rank) * ((high - target) / (high - low));
+        if (below.Rank < first && predicted < first + BeatLeaderScanPageSize * 2) return false;
+        estimate = (int)Math.Min(last, Math.Max(first, predicted));
+        return true;
     }
 
     private static string BuildFetchKey(int page, int count, bool mergeAsScan)
     {
         return (mergeAsScan ? "scan:" : "page:") + count.ToString() + ":" + page.ToString();
-    }
-
-    private static int GetScanPageForRank(int rank)
-    {
-        if (rank <= 0)
-        {
-            return 1;
-        }
-
-        return ((rank - 1) / BeatLeaderScanPageSize) + 1;
-    }
-
-    private static (int LowerRank, int UpperRank) GetScanRankBounds(LeaderboardSessionCache sessionCache, int scanPage)
-    {
-        var lowerRank = ((scanPage - 1) * BeatLeaderScanPageSize) + 1;
-        var upperRank = scanPage * BeatLeaderScanPageSize;
-        if (sessionCache.TotalScores > 0)
-        {
-            upperRank = Math.Min(upperRank, sessionCache.TotalScores);
-        }
-
-        return (lowerRank, upperRank);
-    }
-
-    private static bool HasScanPageCoverage(LeaderboardSessionCache sessionCache, int scanPage)
-    {
-        var (lowerRank, upperRank) = GetScanRankBounds(sessionCache, scanPage);
-        for (var rank = lowerRank; rank <= upperRank; rank++)
-        {
-            if (!sessionCache.ScoresByRank.ContainsKey(rank))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private bool TryFindUnscannedScanPage(
-        LeaderboardSessionCache sessionCache,
-        int lowerPage,
-        int upperPage,
-        int candidatePage,
-        out int page)
-    {
-        page = 0;
-        lowerPage = Math.Max(1, lowerPage);
-        upperPage = Math.Max(lowerPage, upperPage);
-        candidatePage = Math.Max(lowerPage, Math.Min(upperPage, candidatePage));
-
-        for (var offset = 0; offset <= upperPage - lowerPage; offset++)
-        {
-            var lowerCandidate = candidatePage - offset;
-            if (lowerCandidate >= lowerPage && IsScanPageFetchable(sessionCache, lowerCandidate))
-            {
-                page = lowerCandidate;
-                return true;
-            }
-
-            var upperCandidate = candidatePage + offset;
-            if (upperCandidate != lowerCandidate
-                && upperCandidate <= upperPage
-                && IsScanPageFetchable(sessionCache, upperCandidate))
-            {
-                page = upperCandidate;
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private bool IsScanPageFetchable(LeaderboardSessionCache sessionCache, int scanPage)
-    {
-        lock (pageFetchSync)
-        {
-            if (scannedRankPages.Contains(scanPage)
-                || pagesInFlight.Contains(BuildFetchKey(scanPage, BeatLeaderScanPageSize, mergeAsScan: true)))
-            {
-                return false;
-            }
-        }
-
-        return !HasScanPageCoverage(sessionCache, scanPage);
-    }
-
-    private static ScanPageRelation ResolveScanPageRelation(
-        LeaderboardSessionCache sessionCache,
-        ProjectionResult projection,
-        int scanPage)
-    {
-        var (lowerRank, upperRank) = GetScanRankBounds(sessionCache, scanPage);
-        var rows = sessionCache.ScoresByRank.Values
-            .Where(row => row.Rank >= lowerRank && row.Rank <= upperRank)
-            .OrderBy(row => row.Rank)
-            .ToList();
-        if (rows.Count == 0)
-        {
-            return ScanPageRelation.Unknown;
-        }
-
-        var first = rows[0];
-        var last = rows[rows.Count - 1];
-        if (IsProjectionBetterOrEqual(sessionCache, projection, first))
-        {
-            return ScanPageRelation.ProjectionAbovePage;
-        }
-
-        if (!IsProjectionBetterOrEqual(sessionCache, projection, last))
-        {
-            return ScanPageRelation.ProjectionBelowPage;
-        }
-
-        return ScanPageRelation.ContainsProjection;
-    }
-
-    private static bool HasCloseKnownAbove(LeaderboardSessionCache sessionCache, ProjectionResult projection)
-    {
-        double? bestPpGap = null;
-        double? bestScoreGapRatio = null;
-        var scoreGapDenominator = ResolveScoreGapDenominator(sessionCache);
-        foreach (var row in sessionCache.ScoresByRank.Values)
-        {
-            if (IsProjectionBetterOrEqual(sessionCache, projection, row))
-            {
-                continue;
-            }
-
-            if (TryResolvePpGap(sessionCache, projection, row, out var ppGap))
-            {
-                bestPpGap = !bestPpGap.HasValue ? ppGap : Math.Min(bestPpGap.Value, ppGap);
-            }
-            else if (TryResolveScoreGapRatio(projection, row, scoreGapDenominator, out var scoreGapRatio))
-            {
-                bestScoreGapRatio = !bestScoreGapRatio.HasValue ? scoreGapRatio : Math.Min(bestScoreGapRatio.Value, scoreGapRatio);
-            }
-        }
-
-        if (bestPpGap.HasValue)
-        {
-            var projectedPp = projection.RankingPp ?? projection.ProjectedPp;
-            var closeEnoughGap = Math.Min(
-                RankedScanMaxPpGap,
-                Math.Max(RankedScanMinPpGap, projectedPp.GetValueOrDefault() * RankedScanPpGapRatio));
-            return bestPpGap.Value <= closeEnoughGap;
-        }
-
-        return bestScoreGapRatio.HasValue && bestScoreGapRatio.Value <= ScoreScanCloseEnoughRatio;
-    }
-
-    private static bool TryResolvePpGap(
-        LeaderboardSessionCache sessionCache,
-        ProjectionResult projection,
-        BeatLeaderScoreRow row,
-        out double gap)
-    {
-        gap = 0;
-        if (!sessionCache.RankByPp || !projection.RankingPp.HasValue || !row.Pp.HasValue || row.Pp.Value <= 0)
-        {
-            return false;
-        }
-
-        gap = row.Pp.Value - projection.RankingPp.Value;
-        return gap >= 0;
-    }
-
-    private static bool TryResolveScoreGapRatio(
-        ProjectionResult projection,
-        BeatLeaderScoreRow row,
-        int denominator,
-        out double gapRatio)
-    {
-        gapRatio = 0;
-        var projectedScore = projection.ProjectedFinalScore.GetValueOrDefault();
-        if (projectedScore <= 0 || row.ModifiedScore <= projectedScore || denominator <= 0)
-        {
-            return false;
-        }
-
-        gapRatio = (double)(row.ModifiedScore - projectedScore) / denominator;
-        return gapRatio >= 0;
-    }
-
-    private static int ResolveScoreGapDenominator(LeaderboardSessionCache sessionCache)
-    {
-        var configuredMax = sessionCache.EffectiveMaxScore ?? sessionCache.MaxScore;
-        if (configuredMax.HasValue && configuredMax.Value > 0)
-        {
-            return configuredMax.Value;
-        }
-
-        return sessionCache.ScoresByRank.Values
-            .Select(score => Math.Max(1, score.ModifiedScore))
-            .DefaultIfEmpty(1)
-            .Max();
-    }
-
-    private static bool IsProjectionBetterOrEqual(
-        LeaderboardSessionCache sessionCache,
-        ProjectionResult projection,
-        BeatLeaderScoreRow row)
-    {
-        if (sessionCache.RankByPp && projection.RankingPp.HasValue && row.Pp.GetValueOrDefault() > 0)
-        {
-            return projection.RankingPp.Value >= row.Pp!.Value;
-        }
-
-        return projection.ProjectedFinalScore.GetValueOrDefault() >= row.ModifiedScore;
-    }
-
-    private enum ScanPageRelation
-    {
-        Unknown,
-        ProjectionAbovePage,
-        ProjectionBelowPage,
-        ContainsProjection
     }
 
     private async Task TryLoadDifficultyRatingsAsync(
@@ -716,12 +543,16 @@ public sealed class BeatLeaderOverlaySessionManager
                 return;
             }
 
+            // On an all-NF board the map may be the only evidence of ranked
+            // scoring. Its -1 NF value zeros PP, never the score tie-breaker.
+            if (matched.Status == 3 && DifficultyMatches(matched.DifficultyName, beatmap.Difficulty))
+                sessionCache.MarkBeatLeaderRanked();
             sessionCache.ApplyMaxScore(matched.MaxScore);
-            normalDifficultyRatings = ResolveDifficultyRatings(matched, beatmap.ActiveModifiers, includeNoFailPenalty: false);
-            normalDifficultyRatings.Value.ApplyTo(sessionCache);
-            logger.Info(
-                "session_difficulty_ratings_applied",
-                $"source=map_hash_difficulty; difficulty={matched.DifficultyName}/{matched.ModeName}; ranked={sessionCache.Ranked}; maxScore={sessionCache.MaxScore?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "(none)"}; stars={sessionCache.StarRating?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) ?? "(none)"}; pass={sessionCache.PassRating?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) ?? "(none)"}; acc={sessionCache.AccRating?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) ?? "(none)"}; tech={sessionCache.TechRating?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) ?? "(none)"}; modifierMultiplier={sessionCache.ModifierMultiplier:0.###}.");
+            ResolveDifficultyRatings(matched, beatmap.ActiveModifiers, includeNoFailPenalty: false).ApplyTo(sessionCache);
+            if (verbose)
+                logger.Info(
+                    "session_difficulty_ratings_applied",
+                    $"source=map_hash_difficulty; difficulty={matched.DifficultyName}/{matched.ModeName}; ranked={sessionCache.Ranked}; maxScore={sessionCache.MaxScore?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "(none)"}; stars={sessionCache.StarRating?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) ?? "(none)"}; pass={sessionCache.PassRating?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) ?? "(none)"}; acc={sessionCache.AccRating?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) ?? "(none)"}; tech={sessionCache.TechRating?.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) ?? "(none)"}; modifierMultiplier={sessionCache.ModifierMultiplier:0.###}.");
             LogScoreModifierState(
                 "session_difficulty_modifier_values_applied",
                 "source=map_hash_difficulty",
@@ -729,9 +560,9 @@ public sealed class BeatLeaderOverlaySessionManager
                 sessionCache);
             failedNoFailRatingsApplied = false;
 
-            if (BeatLeaderModifierPolicy.HasNoFail(beatmap.ActiveModifiers))
+            if (matched.TryResolveScoreModifierMultipliers(new[] { "NF" }, out _, out var nfMultiplier))
             {
-                failedNoFailDifficultyRatings = ResolveDifficultyRatings(matched, beatmap.ActiveModifiers, includeNoFailPenalty: true);
+                sessionCache.BeatLeaderNoFailPenalty = 1d - nfMultiplier;
             }
         }
         catch (OperationCanceledException)
@@ -800,9 +631,10 @@ public sealed class BeatLeaderOverlaySessionManager
         }
 
         sessionCache.ApplyScoreModifierMultipliers(positiveMultiplier, negativeMultiplier);
-        logger.Info(
-            "session_score_modifier_values_applied",
-            $"source=leaderboard_container; mods={string.Join(",", scoringModifiers)}; positive={positiveMultiplier:0.####}; negative={negativeMultiplier:0.####}; total={positiveMultiplier * negativeMultiplier:0.####}.");
+        if (verbose)
+            logger.Info(
+                "session_score_modifier_values_applied",
+                $"source=leaderboard_container; mods={string.Join(",", scoringModifiers)}; positive={positiveMultiplier:0.####}; negative={negativeMultiplier:0.####}; total={positiveMultiplier * negativeMultiplier:0.####}.");
     }
 
     private void LogScoreModifierState(
@@ -811,6 +643,7 @@ public sealed class BeatLeaderOverlaySessionManager
         IReadOnlyList<string> activeModifiers,
         LeaderboardSessionCache sessionCache)
     {
+        if (!verbose) return;
         var scoringModifiers = BeatLeaderModifierPolicy.GetScoringModifiers(activeModifiers, includeNoFailPenalty: false);
         if (scoringModifiers.Count == 0)
         {
@@ -829,32 +662,17 @@ public sealed class BeatLeaderOverlaySessionManager
             return;
         }
 
-        if (runState.IsFailedWithNoFail)
-        {
-            if (!failedNoFailRatingsApplied && failedNoFailDifficultyRatings.HasValue)
-            {
-                failedNoFailDifficultyRatings.Value.ApplyTo(cache);
-                failedNoFailRatingsApplied = true;
-                logger.Info("session_modifier_ratings_applied", $"Applied {cache.SourceName} No Fail penalty after real fail.");
-            }
-            else if (IsScoreSaberCache(cache))
-            {
-                TryApplyScoreSaberScoreModifiers(cache, runState.ActiveModifiers, includeNoFailPenalty: true);
-                failedNoFailRatingsApplied = true;
-            }
-
+        if (failedNoFailRatingsApplied == runState.IsFailedWithNoFail)
             return;
-        }
 
-        if (failedNoFailRatingsApplied && normalDifficultyRatings.HasValue)
+        failedNoFailRatingsApplied = runState.IsFailedWithNoFail;
+        if (IsScoreSaberCache(cache))
+            TryApplyScoreSaberScoreModifiers(cache, runState.ActiveModifiers, failedNoFailRatingsApplied);
+        else if (!cache.Ranked)
         {
-            normalDifficultyRatings.Value.ApplyTo(cache);
-            failedNoFailRatingsApplied = false;
-        }
-        else if (failedNoFailRatingsApplied && IsScoreSaberCache(cache))
-        {
-            TryApplyScoreSaberScoreModifiers(cache, runState.ActiveModifiers, includeNoFailPenalty: false);
-            failedNoFailRatingsApplied = false;
+            // BeatLeader sums negative modifiers. On ranked maps NF zeros PP only.
+            var penalty = failedNoFailRatingsApplied ? cache.BeatLeaderNoFailPenalty : 0d;
+            cache.ApplyScoreModifierMultipliers(cache.PositiveScoreModifierMultiplier, normalNegativeMultiplier - penalty);
         }
     }
 
@@ -873,16 +691,17 @@ public sealed class BeatLeaderOverlaySessionManager
                 includeNoFailPenalty,
                 sessionCache.PositiveModifiers,
                 out var positiveMultiplier,
-                out var negativeMultiplier))
+                out var negativeMultiplier, sessionCache.ScoreSaberModifierValues))
         {
             sessionCache.ApplyScoreModifierMultipliers(1d, 1d);
             return;
         }
 
         sessionCache.ApplyScoreModifierMultipliers(positiveMultiplier, negativeMultiplier);
-        logger.Info(
-            "session_scoresaber_modifier_values_applied",
-            $"mods={string.Join(",", activeModifiers ?? Array.Empty<string>())}; positiveEnabled={sessionCache.PositiveModifiers}; positive={positiveMultiplier:0.####}; negative={negativeMultiplier:0.####}; total={positiveMultiplier * negativeMultiplier:0.####}.");
+        if (verbose)
+            logger.Info(
+                "session_scoresaber_modifier_values_applied",
+                $"mods={string.Join(",", activeModifiers ?? Array.Empty<string>())}; positiveEnabled={sessionCache.PositiveModifiers}; positive={positiveMultiplier:0.####}; negative={negativeMultiplier:0.####}; total={positiveMultiplier * negativeMultiplier:0.####}.");
     }
 
     private static bool IsScoreSaberCache(LeaderboardSessionCache? sessionCache)
@@ -907,7 +726,7 @@ public sealed class BeatLeaderOverlaySessionManager
             return string.Empty;
         }
 
-        return value.Replace(" ", string.Empty).Replace("+", "Plus").Trim();
+        return value!.Replace(" ", string.Empty).Replace("+", "Plus")!.Trim();
     }
 
     private readonly struct DifficultyRatingSnapshot

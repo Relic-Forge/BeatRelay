@@ -2,16 +2,6 @@ namespace BeatRelay.Diagnostics;
 
 public sealed class ConfigurableOverlayLogger : IOverlayLogger
 {
-    private static readonly System.Collections.Generic.HashSet<string> VerboseInfoEvents =
-        new(System.StringComparer.OrdinalIgnoreCase)
-        {
-            "runtime_overlay_snapshot",
-            "runtime_session_start_result",
-            "session_page_fetched",
-            "performance_menu_registration",
-            "performance_renderer_summary"
-        };
-
     private readonly IOverlayLogger innerLogger;
     private readonly bool debugEnabled;
 
@@ -23,13 +13,16 @@ public sealed class ConfigurableOverlayLogger : IOverlayLogger
 
     public void Info(string eventName, string message)
     {
-        if (!debugEnabled && VerboseInfoEvents.Contains(eventName))
+        if (!debugEnabled && eventName != "plugin_startup")
         {
             return;
         }
 
         innerLogger.Info(eventName, message);
     }
+
+    internal static bool IsVerbose(IOverlayLogger logger) =>
+        logger is not ConfigurableOverlayLogger configured || configured.debugEnabled;
 
     public void Warn(string eventName, string message)
     {

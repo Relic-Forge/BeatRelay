@@ -3,7 +3,7 @@
   "id": "BeatRelay",
   "name": "BeatRelay",
   "author": "Relic Forge",
-  "version": "0.1.1",
+  "version": "1.0.0",
   "description": "PC Beat Saber overlay that projects BeatLeader and ScoreSaber leaderboard rank during gameplay.",
   "gameVersion": "1.40.8",
   "dependsOn": {

@@ -8,44 +8,6 @@ namespace BeatRelay.Ranking;
 
 public sealed class ProjectionEngine
 {
-    private const int SparseSegmentProbeMinimumRows = 50;
-
-    private static readonly (double Accuracy, double Value)[] BeatLeaderAccCurve =
-    {
-        (1.0, 7.424),
-        (0.999, 6.241),
-        (0.9975, 5.158),
-        (0.995, 4.010),
-        (0.9925, 3.241),
-        (0.99, 2.700),
-        (0.9875, 2.303),
-        (0.985, 2.007),
-        (0.9825, 1.786),
-        (0.98, 1.618),
-        (0.9775, 1.490),
-        (0.975, 1.392),
-        (0.9725, 1.315),
-        (0.97, 1.256),
-        (0.965, 1.167),
-        (0.96, 1.094),
-        (0.955, 1.039),
-        (0.95, 1.000),
-        (0.94, 0.931),
-        (0.93, 0.867),
-        (0.92, 0.813),
-        (0.91, 0.768),
-        (0.9, 0.729),
-        (0.875, 0.650),
-        (0.85, 0.581),
-        (0.825, 0.522),
-        (0.8, 0.473),
-        (0.75, 0.404),
-        (0.7, 0.345),
-        (0.65, 0.296),
-        (0.6, 0.256),
-        (0.0, 0.0)
-    };
-
     public ProjectionResult Project(BeatmapRunState runState, LeaderboardSessionCache cache, bool useRawPpRank = false)
     {
         if (runState == null)
@@ -67,7 +29,7 @@ public sealed class ProjectionEngine
             };
         }
 
-        if (ResolveCurrentRankingScore(runState, cache) <= 0)
+        if (runState.CurrentScore <= 0 && runState.CurrentModifiedScore <= 0)
         {
             return new ProjectionResult
             {
@@ -76,36 +38,48 @@ public sealed class ProjectionEngine
             };
         }
 
-        var projectedFinalScore = ComputeProjectedScore(runState, cache);
-        var knownMaxModifiedScore = ResolveKnownMaxModifiedScore(runState, cache);
-        if (knownMaxModifiedScore.HasValue && !IsBeatLeaderUnrankedCache(cache))
+        int projectedFinalScore;
+        int rankingScore;
+        if (IsScoreSaberCache(cache))
         {
-            projectedFinalScore = Math.Min(projectedFinalScore, knownMaxModifiedScore.Value);
+            projectedFinalScore = ComputeScoreSaberRankingScore(runState, cache);
+            rankingScore = projectedFinalScore;
         }
+        else if (cache.Ranked && cache.MaxScore is > 0 && runState.Accuracy > 0)
+        {
+            // Ranked BeatLeader ignores positive score bonuses and NF when ordering
+            // equal zero-PP runs. Other negative score modifiers still apply.
+            var projectedBase = Math.Round(cache.MaxScore.Value * Clamp01(runState.Accuracy), MidpointRounding.AwayFromZero);
+            rankingScore = (int)(Math.Max(runState.CurrentScore, projectedBase) * cache.NegativeScoreModifierMultiplier);
+        }
+        else
+        {
+            projectedFinalScore = ComputeProjectedScore(runState, cache);
+            var knownMaxModifiedScore = ResolveKnownMaxModifiedScore(runState, cache);
+            if (knownMaxModifiedScore.HasValue && !IsBeatLeaderUnrankedCache(cache))
+            {
+                projectedFinalScore = Math.Min(projectedFinalScore, knownMaxModifiedScore.Value);
+            }
 
-        var rankingScore = ComputeRankingScore(runState, cache, projectedFinalScore);
+            rankingScore = ComputeRankingScore(runState, cache, projectedFinalScore);
+        }
 
         var rows = cache.ScoresByRank.Values
             .OrderBy(row => row.Rank)
             .ToList();
         var projectedPp = cache.SupportsPp
-            ? EstimateRankedProjectedPp(runState, cache, rankingScore, projectedFinalScore, rows)
+            ? EstimateRankedProjectedPp(runState, cache)
             : null;
-        var rankingPp = cache.RankByPp && useRawPpRank
+        var rankingPp = cache.RankByPp && (useRawPpRank || runState.IsFailedWithNoFail)
             ? projectedPp
             : null;
-        var usePpRanking = cache.RankByPp && useRawPpRank && rankingPp.HasValue;
-        var useAccuracyRanking = IsScoreSaberCache(cache);
-        var rankingAccuracy = ResolveRankingAccuracy(runState, cache, rankingScore);
+        var usePpRanking = rankingPp.HasValue;
         var insertion = ResolveInsertionRank(
             rows,
             rankingScore,
             rankingPp,
-            rankingAccuracy,
             usePpRanking,
-            useAccuracyRanking,
-            cache.TotalScores,
-            cache.ItemsPerPage);
+            cache);
         var insertionRank = insertion.Rank;
 
         var exactCovered = cache.HasCoverageAroundRank(insertionRank, 1);
@@ -130,64 +104,34 @@ public sealed class ProjectionEngine
         System.Collections.Generic.IReadOnlyList<BeatLeader.BeatLeaderScoreRow> rows,
         int projectedFinalScore,
         double? rankingPp,
-        double rankingAccuracy,
         bool usePpRanking,
-        bool useAccuracyRanking,
-        int totalScores,
-        int itemsPerPage)
+        LeaderboardSessionCache cache)
     {
-        if (rows.Count == 0)
+        // Every row the projection trails (including ties) rules out the ranks
+        // above it, even when it came from a distant, short page.
+        // Leave missing leading rows visible so the overlay refreshes them.
+        var boundary = rows[0].Rank;
+        foreach (var row in rows)
         {
-            return new InsertionRank(1, false, null);
-        }
-
-        var segments = BuildKnownRankSegments(rows);
-        var maxSmallGap = Math.Max(1, itemsPerPage - 1);
-        for (var i = 0; i < segments.Count; i++)
-        {
-            var segment = segments[i];
-            foreach (var row in segment)
+            if (IsStrictlyBetter(projectedFinalScore, rankingPp, row, usePpRanking))
             {
-                if (IsBetterOrEqual(projectedFinalScore, rankingPp, rankingAccuracy, row, usePpRanking, useAccuracyRanking))
-                {
-                    return new InsertionRank(row.Rank, true, null);
-                }
+                // A hole within an already fetched page should leave room
+                // for the remembered opponent while that page refreshes.
+                var page = cache.GetPageForRank(boundary);
+                return row.Rank == boundary || (page == cache.GetPageForRank(row.Rank) && cache.FetchedPages.Contains(page))
+                    ? new InsertionRank(row.Rank, row.Rank == boundary, null)
+                    : new InsertionRank(boundary, false, boundary);
             }
 
-            var boundaryRank = segment[segment.Count - 1].Rank + 1;
-            if (totalScores > 0)
-            {
-                boundaryRank = Math.Min(boundaryRank, totalScores + 1);
-            }
-
-            if (i + 1 < segments.Count)
-            {
-                var nextSegment = segments[i + 1];
-                var nextKnownRank = nextSegment[0].Rank;
-                var missingRanksBetweenSegments = Math.Max(0, nextKnownRank - boundaryRank);
-                if (missingRanksBetweenSegments <= maxSmallGap)
-                {
-                    continue;
-                }
-
-                var nextKnownRow = nextSegment[0];
-                if (nextSegment.Count >= SparseSegmentProbeMinimumRows
-                    && !IsBetterOrEqual(projectedFinalScore, rankingPp, rankingAccuracy, nextKnownRow, usePpRanking, useAccuracyRanking))
-                {
-                    continue;
-                }
-            }
-
-            return new InsertionRank(boundaryRank, false, boundaryRank);
+            boundary = row.Rank + 1;
         }
 
-        var fallbackRank = Math.Max(1, rows[rows.Count - 1].Rank + 1);
-        if (totalScores > 0)
+        if (cache.TotalScores > 0 && boundary > cache.TotalScores)
         {
-            fallbackRank = Math.Min(fallbackRank, totalScores + 1);
+            return new InsertionRank(cache.TotalScores + 1, true, null);
         }
 
-        return new InsertionRank(fallbackRank, false, fallbackRank);
+        return new InsertionRank(boundary, false, boundary);
     }
 
     private readonly struct InsertionRank
@@ -206,42 +150,9 @@ public sealed class ProjectionEngine
         public int? SuggestedRankToFetch { get; }
     }
 
-    private static System.Collections.Generic.IReadOnlyList<System.Collections.Generic.IReadOnlyList<BeatLeader.BeatLeaderScoreRow>> BuildKnownRankSegments(
-        System.Collections.Generic.IReadOnlyList<BeatLeader.BeatLeaderScoreRow> rows)
-    {
-        var segments = new System.Collections.Generic.List<System.Collections.Generic.IReadOnlyList<BeatLeader.BeatLeaderScoreRow>>();
-        var current = new System.Collections.Generic.List<BeatLeader.BeatLeaderScoreRow>();
-        var expectedRank = -1;
-        foreach (var row in rows)
-        {
-            if (current.Count == 0 || row.Rank == expectedRank)
-            {
-                current.Add(row);
-                expectedRank = row.Rank + 1;
-                continue;
-            }
-
-            segments.Add(current);
-            current = new System.Collections.Generic.List<BeatLeader.BeatLeaderScoreRow> { row };
-            expectedRank = row.Rank + 1;
-        }
-
-        if (current.Count > 0)
-        {
-            segments.Add(current);
-        }
-
-        return segments;
-    }
-
     private static int ComputeProjectedScore(BeatmapRunState runState, LeaderboardSessionCache cache)
     {
         var currentScore = ResolveCurrentRankingScore(runState, cache);
-        if (currentScore <= 0)
-        {
-            return 0;
-        }
-
         var liveAccuracy = Clamp01(runState.Accuracy);
         if (liveAccuracy <= 0)
         {
@@ -259,19 +170,32 @@ public sealed class ProjectionEngine
             return currentScore;
         }
 
-        var scoreSaberMode = IsScoreSaberCache(cache);
-        if (!HasActiveScoreModifiers(runState) && (scoreSaberMode || !cache.Ranked))
-        {
-            return currentScore;
-        }
-
         var projected = (int)Math.Round(knownMax * liveAccuracy, MidpointRounding.AwayFromZero);
-        if (scoreSaberMode)
+        return Math.Max(currentScore, projected);
+    }
+
+    // ScoreSaber orders its leaderboard by modified score = unmodified score x (1 + sum of modifier
+    // values), and computes pp from modified score / unmodified max. Verified against the game's
+    // ScoreController (modifiedScore = multipliedScore x total) and live ScoreSaber leaderboard rows.
+    // The modifier total is applied exactly once, to a projection built on the unmodified max.
+    private static int ComputeScoreSaberRankingScore(BeatmapRunState runState, LeaderboardSessionCache cache)
+    {
+        var baseScore = runState.CurrentScore > 0 ? runState.CurrentScore : runState.CurrentModifiedScore;
+        var projectedBase = Math.Max(0, baseScore);
+        var maxScore = cache.MaxScore.GetValueOrDefault();
+        var liveAccuracy = Clamp01(runState.Accuracy);
+        if (maxScore > 0)
         {
-            projected = ApplyScoreModifierMultiplier(projected, cache);
+            // Runtime accuracy is measured before the game's modifier multiplier.
+            if (liveAccuracy > 0)
+            {
+                projectedBase = Math.Max(projectedBase, (int)Math.Round(maxScore * liveAccuracy, MidpointRounding.AwayFromZero));
+            }
+
+            projectedBase = Math.Min(projectedBase, maxScore);
         }
 
-        return Math.Max(currentScore, projected);
+        return ApplyScoreModifierMultiplier(projectedBase, cache);
     }
 
     private static int ComputeRankingScore(BeatmapRunState runState, LeaderboardSessionCache cache, int projectedFinalScore)
@@ -323,26 +247,22 @@ public sealed class ProjectionEngine
         return Math.Max(0, (int)Math.Round(score * multiplier, MidpointRounding.AwayFromZero));
     }
 
+    // Accuracy that ScoreSaber's pp curve uses: modified score divided by the *unmodified* max.
     private static double ResolveRankingAccuracy(BeatmapRunState runState, LeaderboardSessionCache cache, int rankingScore)
     {
         var liveAccuracy = Clamp01(runState.Accuracy);
-        if (!IsScoreSaberCache(cache) || !HasEffectiveScoreModifier(cache))
+        if (!IsScoreSaberCache(cache))
         {
             return liveAccuracy;
         }
 
-        var knownMax = ResolveKnownMaxModifiedScore(runState, cache).GetValueOrDefault();
-        if (knownMax <= 0 || rankingScore <= 0)
+        var maxScore = cache.MaxScore.GetValueOrDefault();
+        if (maxScore <= 0 || rankingScore <= 0)
         {
             return liveAccuracy;
         }
 
-        return Clamp01((double)rankingScore / knownMax);
-    }
-
-    private static bool HasEffectiveScoreModifier(LeaderboardSessionCache cache)
-    {
-        return Math.Abs(cache.ScoreModifierMultiplier - 1d) > 0.0001d;
+        return Clamp01((double)rankingScore / maxScore);
     }
 
     private static bool HasActiveScoreModifiers(BeatmapRunState runState)
@@ -366,7 +286,7 @@ public sealed class ProjectionEngine
         }
 
         var projectedBaseScore = (int)Math.Round(maxScore * Clamp01(accuracy), MidpointRounding.AwayFromZero);
-        if (!HasActiveScoreModifiers(runState) || Math.Abs(cache.ScoreModifierMultiplier - 1d) <= 0.0001d)
+        if (!HasActiveScoreModifiers(runState))
         {
             return Math.Max(0, projectedBaseScore);
         }
@@ -378,211 +298,35 @@ public sealed class ProjectionEngine
         return Math.Max(0, modifiedScore);
     }
 
-    private static bool IsBetterOrEqual(int projectedFinalScore, double? rankingPp, double rankingAccuracy, BeatLeader.BeatLeaderScoreRow row, bool usePpRanking, bool useAccuracyRanking)
+    // Both leaderboards keep an earlier score ahead of a later one that ties it, so only a strictly
+    // better projection takes a row's place. ScoreSaber rows are ordered by modified score.
+    private static bool IsStrictlyBetter(int projectedFinalScore, double? rankingPp, BeatLeader.BeatLeaderScoreRow row, bool usePpRanking)
     {
-        if (useAccuracyRanking)
-        {
-            var rowAccuracy = row.Accuracy.GetValueOrDefault();
-            if (rowAccuracy > 1.0001d)
-            {
-                rowAccuracy /= 100d;
-            }
-
-            return rankingAccuracy >= rowAccuracy;
-        }
-
         if (!usePpRanking)
         {
-            return projectedFinalScore >= row.ModifiedScore;
+            return projectedFinalScore > row.ModifiedScore;
         }
 
         var rowPp = row.Pp.GetValueOrDefault();
         if (rowPp <= 0)
         {
-            return projectedFinalScore >= row.ModifiedScore;
+            return rankingPp > 0d || projectedFinalScore > row.ModifiedScore;
         }
 
-        return rankingPp.GetValueOrDefault() >= rowPp;
+        return rankingPp.GetValueOrDefault() > rowPp;
     }
 
-    private static double? EstimateRankedProjectedPp(
-        BeatmapRunState runState,
-        LeaderboardSessionCache cache,
-        int rankingScore,
-        int projectedFinalScore,
-        System.Collections.Generic.IReadOnlyList<BeatLeader.BeatLeaderScoreRow> rows)
+    private static double? EstimateRankedProjectedPp(BeatmapRunState runState, LeaderboardSessionCache cache)
     {
-        if (cache.HasBeatLeaderRatings)
-        {
-            return EstimateBeatLeaderCurvePp(runState, cache, projectedFinalScore);
-        }
+        // BeatLeader already applies the selected mods in its per-map table.
+        var accuracy = Clamp01(runState.Accuracy);
+        if (!IsScoreSaberCache(cache))
+            return runState.IsFailedWithNoFail ? 0d : cache.Curve?.Calculate(accuracy, 0d, false, false);
 
-        var starRating = cache.StarRating.GetValueOrDefault();
-        if (cache.UsesScoreSaberPpCurve && starRating > 0d)
-        {
-            var effectiveAccuracy = ResolveRankingAccuracy(runState, cache, projectedFinalScore);
-            return ScoreSaberPpCalculator.Calculate(starRating, effectiveAccuracy);
-        }
-
-        return EstimateProjectedPpFromScore(rankingScore, rows);
-    }
-
-    private static double? EstimateProjectedPpFromScore(int projectedFinalScore, System.Collections.Generic.IReadOnlyList<BeatLeader.BeatLeaderScoreRow> rows)
-    {
-        var ppRows = rows
-            .Where(row => row.Pp.HasValue && row.Pp.Value > 0)
-            .OrderByDescending(row => row.ModifiedScore)
-            .ToList();
-
-        if (ppRows.Count == 0)
-        {
-            return null;
-        }
-
-        if (ppRows.Count == 1)
-        {
-            return Math.Max(0, ppRows[0].Pp!.Value * Clamp01((projectedFinalScore + 1d) / Math.Max(1d, ppRows[0].ModifiedScore)));
-        }
-
-        if (projectedFinalScore >= ppRows[0].ModifiedScore)
-        {
-            return Extrapolate(projectedFinalScore, ppRows[0], ppRows[1]);
-        }
-
-        var lastIndex = ppRows.Count - 1;
-        if (projectedFinalScore <= ppRows[lastIndex].ModifiedScore)
-        {
-            return Extrapolate(projectedFinalScore, ppRows[lastIndex - 1], ppRows[lastIndex]);
-        }
-
-        for (var i = 0; i < ppRows.Count - 1; i++)
-        {
-            var high = ppRows[i];
-            var low = ppRows[i + 1];
-            if (projectedFinalScore <= high.ModifiedScore && projectedFinalScore >= low.ModifiedScore)
-            {
-                var denominator = high.ModifiedScore - low.ModifiedScore;
-                if (denominator <= 0)
-                {
-                    return Math.Max(0, low.Pp!.Value);
-                }
-
-                var t = (double)(projectedFinalScore - low.ModifiedScore) / denominator;
-                return Math.Max(0, low.Pp!.Value + ((high.Pp!.Value - low.Pp!.Value) * t));
-            }
-        }
-
-        return null;
-    }
-
-    private static double? EstimateBeatLeaderCurvePp(BeatmapRunState runState, LeaderboardSessionCache cache, int projectedFinalScore)
-    {
-        var modifierMultiplier = cache.ModifierMultiplier <= 0 ? 0d : cache.ModifierMultiplier;
-        var passRating = cache.PassRating.GetValueOrDefault() * modifierMultiplier;
-        var accRating = cache.AccRating.GetValueOrDefault() * modifierMultiplier;
-        var techRating = cache.TechRating.GetValueOrDefault() * modifierMultiplier;
-        if (passRating <= 0 && accRating <= 0 && techRating <= 0)
-        {
-            return null;
-        }
-
-        var percentage = ResolveProjectedAccuracyPercent(runState, cache, projectedFinalScore);
-        if (percentage <= 0 && runState.CurrentModifiedScore > 0)
-        {
-            percentage = NormalizePredictedAccuracyPercent(cache.PredictedAcc.GetValueOrDefault(95d));
-        }
-
-        return CalculateBeatLeaderPpAtPercentage(percentage, accRating, passRating, techRating, failed: runState.IsFailedWithNoFail, paused: false);
-    }
-
-    private static double ResolveProjectedAccuracyPercent(BeatmapRunState runState, LeaderboardSessionCache cache, int projectedFinalScore)
-    {
-        var knownMax = ResolveKnownMaxModifiedScore(runState, cache).GetValueOrDefault();
-        if (knownMax > 0 && projectedFinalScore > 0)
-        {
-            return Math.Max(0d, Math.Min(100d, ((double)projectedFinalScore / knownMax) * 100d));
-        }
-
-        return Clamp01(runState.Accuracy) * 100d;
-    }
-
-    // Mirrors PPPredictor.Core DataType.Curve.BeatLeaderPPPCurve.CalculatePPatPercentage.
-    private static double CalculateBeatLeaderPpAtPercentage(double percentage, double accRating, double passRating, double techRating, bool failed, bool paused)
-    {
-        if (failed || paused)
-        {
-            return 0;
-        }
-
-        var accuracy = Math.Max(0d, Math.Min(100d, percentage)) / 100d;
-        var passPp = (15.2 * Math.Exp(Math.Pow(passRating, 1d / 2.62d))) - 30d;
-        if (double.IsNaN(passPp) || double.IsInfinity(passPp) || passPp < 0)
-        {
-            passPp = 0;
-        }
-
-        var accPp = BeatLeaderAccCurveValue(accuracy) * accRating * 34d;
-        var techPp = Math.Exp(1.9d * accuracy) * 1.08d * techRating;
-        var rawPp = InflateBeatLeaderPp(passPp + accPp + techPp);
-        return rawPp <= 0 || double.IsNaN(rawPp) || double.IsInfinity(rawPp) ? 0 : rawPp;
-    }
-
-    private static double NormalizePredictedAccuracyPercent(double predictedAcc)
-    {
-        if (predictedAcc <= 0)
-        {
-            return 95d;
-        }
-
-        return predictedAcc <= 1.0001d ? predictedAcc * 100d : predictedAcc;
-    }
-
-    private static double BeatLeaderAccCurveValue(double accuracy)
-    {
-        var clamped = Clamp01(accuracy);
-        for (var i = 1; i < BeatLeaderAccCurve.Length; i++)
-        {
-            var previous = BeatLeaderAccCurve[i - 1];
-            var current = BeatLeaderAccCurve[i];
-            if (clamped > previous.Accuracy || clamped < current.Accuracy)
-            {
-                continue;
-            }
-
-            var denominator = previous.Accuracy - current.Accuracy;
-            if (denominator <= 0)
-            {
-                return current.Value;
-            }
-
-            var t = (clamped - current.Accuracy) / denominator;
-            return current.Value + ((previous.Value - current.Value) * t);
-        }
-
-        return BeatLeaderAccCurve[BeatLeaderAccCurve.Length - 1].Value;
-    }
-
-    private static double InflateBeatLeaderPp(double pp)
-    {
-        if (pp <= 0)
-        {
-            return 0;
-        }
-
-        const double scale = 650d;
-        return (scale * Math.Pow(pp, 1.3d)) / Math.Pow(scale, 1.3d);
-    }
-
-    private static double Extrapolate(int projectedFinalScore, BeatLeader.BeatLeaderScoreRow a, BeatLeader.BeatLeaderScoreRow b)
-    {
-        var denominator = a.ModifiedScore - b.ModifiedScore;
-        if (denominator == 0)
-        {
-            return Math.Max(0, a.Pp!.Value);
-        }
-
-        var slope = (a.Pp!.Value - b.Pp!.Value) / denominator;
-        return Math.Max(0, a.Pp.Value + ((projectedFinalScore - a.ModifiedScore) * slope));
+        var disqualified = runState.IsFailedWithNoFail || runState.ActiveModifiers.Any(mod =>
+            BeatLeaderModifierPolicy.NormalizeModifierToken(mod) is "NO" or "NB" or "NA" or "SS");
+        return cache.Curve?.Calculate(accuracy * cache.ScoreModifierMultiplier,
+            cache.StarRating.GetValueOrDefault(), cache.PositiveModifiers, disqualified);
     }
 
     private static double Clamp01(double value)

@@ -10,31 +10,27 @@ using BeatRelay.Diagnostics;
 using BeatRelay.UI;
 using TMPro;
 using UnityEngine;
+using DesktopTextureKey = (string, int, int, int, bool, UnityEngine.FontStyle, UnityEngine.TextAnchor, UnityEngine.Color);
 
 namespace BeatRelay.BeatSaber;
 
-public sealed class InGameOverlayRenderer : MonoBehaviour
+public sealed partial class InGameOverlayRenderer : MonoBehaviour
 {
-    private const int MaxWorldLines = 11;
-    private const float WorldLineSpacing = 0.095f;
+    private const int MaxWorldLines = OverlayConfig.MaxVisiblePlayerCount;
+    private const float WorldRowScale = 1.8f;
     private const float WorldBodyFontSize = 0.39f;
-    private const float WorldRankFontSize = 0.76f;
-    private const float WorldRowRankX = 0.02f;
     private const float WorldRowNameX = 0.17f;
     private const float WorldRowTextYOffset = -0.012f;
-    private const string ScoreSaberDesktopDetailSeparator = "\u00A0\u00A0";
-    private const float WorldRowCompactValueX = 0.37f;
     private const float WorldRowExpandedValueX = 0.72f;
-    private const float WorldRowAnimationOffsetScale = 0.0025f;
     private const float WorldBackgroundZ = 0.000f;
     private const float WorldHighlightZ = -0.002f;
     private const float WorldTextZ = -0.006f;
     private const int WorldTextSortingOrder = 100;
     private const float NoFailHighlightWaveSeconds = 0.9f;
-    private const float DesktopPanelBaseWidth = 430f;
     private const string DefaultWorldPositionPreset = "AboveMultiplier";
     private static readonly Color WorldBackgroundTextureColor = new(0.02f, 0.025f, 0.035f, 1f);
-    private static readonly Color WorldLocalHighlightColor = new(0.431f, 0.212f, 0.514f, 0.95f);
+    private static readonly Color BeatLeaderWash = new(0.70f, 0f, 0.70f, LeaderboardRowStyle.BeatLeaderWashAlpha);
+    private static readonly Color ScoreSaberWash = new(1f, 210f / 255f, 10f / 255f, LeaderboardRowStyle.ScoreSaberWashAlpha);
     private static readonly Color WorldNoFailHighlightColor = new(0.72f, 0.20f, 0.24f, 0.95f);
     private readonly object sync = new();
 
@@ -44,39 +40,42 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
     private bool gameplayActive;
     private bool hudSuppressed;
     private bool customizationPreviewActive;
-    private bool replayModeRenderingEnabled;
-    private double animatedRankValue;
-    private int targetRankValue;
-    private bool hasAnimatedRankValue;
-    private float rankSlideOffsetY;
     private GameObject? worldRoot;
     private TMP_Text[]? worldLines;
     private TMP_Text[]? worldNameLines;
     private TMP_Text[]? worldValueLines;
     private GameObject? worldBackgroundObject;
     private GameObject? worldHighlightObject;
+    private Mesh? worldQuadMesh;
     private GameObject[]? worldRowContainers;
     private Texture2D? worldPanelBackgroundTexture;
-    private Texture2D? worldHighlightTexture;
+    private GameObject[]? worldDividers;
+    private Texture2D? scoreSaberDivider;
+    private Texture2D? beatLeaderDivider;
+    private Texture2D? scoreSaberHighlight;
+    private Texture2D? beatLeaderHighlight;
+    private Texture2D? nfHighlight;
     private Texture2D? worldNoFailHighlightTexture;
     private bool forceWorldTextRefresh = true;
     private GUIStyle? panelStyle;
-    private GUIStyle? titleStyle;
-    private GUIStyle? rankStyle;
-    private GUIStyle? bodyStyle;
     private GUIStyle? rowStyle;
-    private GUIStyle? localRowStyle;
-    private GUIStyle? rowValueStyle;
-    private Texture2D? localRowBackgroundTexture;
     private Texture2D? desktopPanelBackgroundTexture;
-    private readonly Dictionary<string, float> rowAnimationOffsets = new(StringComparer.Ordinal);
     private bool checkedPreferredFontAvailability;
     private bool preferredFontAvailable;
     private float? lastConfiguredScale;
     private float? lastConfiguredDesktopBackgroundOpacity;
-    private float rankFlashStrength;
-    private Color rankFlashColor = Color.white;
     private readonly OverlayExpansionTransition expansionTransition = new();
+    private readonly OverlayRowMotion compactMotion = new();
+    private readonly OverlayRowMotion fullMotion = new();
+    private float entranceProgress = 1f;
+
+    public void SetEntranceProgress(float progress)
+    {
+        progress = Mathf.Clamp01(progress);
+        if (entranceProgress == progress) return;
+        entranceProgress = progress;
+        forceWorldTextRefresh = true;
+    }
     private readonly Dictionary<string, float> worldTextWidths = new(StringComparer.Ordinal);
     private readonly Dictionary<TMP_Text, WorldValueReveal> worldValueReveals = new();
     private float expansionBlend;
@@ -97,6 +96,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
     private float cachedCountersPlusHudDepth = 7f;
     private float nextCountersPlusHudScanTime;
     private float nextWorldOverlayRecoveryLogTime;
+    private float nextWorldOverlayRebuildAllowedTime;
     private long rendererRefreshCount;
     private double rendererRefreshTotalMilliseconds;
     private double rendererRefreshMaxMilliseconds;
@@ -123,6 +123,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         lock (sync)
         {
             config = overlayConfig;
+            desktopSnapshot = null;
             forceWorldTextRefresh = true;
             lastViewModelSignature = string.Empty;
         }
@@ -135,28 +136,25 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         {
             if (customizationPreviewActive != active)
             {
+                compactMotion.Reset();
+                fullMotion.Reset();
                 forceWorldTextRefresh = true;
             }
 
             customizationPreviewActive = active;
+            if (!active) MenuPreviewPose = null;
         }
 
         RefreshBehaviourEnabled();
     }
 
-    public void SetViewModel(OverlayViewModel nextViewModel)
+    public void SetViewModel(OverlayViewModel nextViewModel, bool immediate = false)
     {
         var normalizedViewModel = nextViewModel ?? OverlayViewModel.Hidden();
         lock (sync)
         {
-            var previousRows = viewModel.Rows;
             var previousMode = viewModel.Mode;
             var wasNoFailPenaltyActive = viewModel.NoFailPenaltyActive;
-
-            if (replayModeRenderingEnabled && normalizedViewModel.Mode != OverlayMode.Hidden)
-            {
-                normalizedViewModel.Mode = OverlayMode.Expanded;
-            }
 
             var nextSignature = BuildViewModelSignature(normalizedViewModel, config);
             if (!customizationPreviewActive && string.Equals(nextSignature, lastViewModelSignature, StringComparison.Ordinal))
@@ -165,6 +163,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             }
 
             viewModel = normalizedViewModel;
+            desktopSnapshot = null;
             lastViewModelSignature = nextSignature;
             forceWorldTextRefresh = true;
             if (!wasNoFailPenaltyActive && viewModel.NoFailPenaltyActive)
@@ -178,52 +177,25 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                 forceWorldTextRefresh = true;
             }
 
-            if (replayModeRenderingEnabled && targetExpansionBlend > 0f)
+            if (immediate || previousMode == OverlayMode.Hidden)
             {
-                expansionTransition.Reset(1d);
-                expansionBlend = 1f;
-            }
-
-            if (!customizationPreviewActive && TryResolveLiveRank(viewModel, out var parsedRank))
-            {
-                if (!hasAnimatedRankValue)
-                {
-                    animatedRankValue = parsedRank;
-                    targetRankValue = parsedRank;
-                    hasAnimatedRankValue = true;
-                }
-                else if (targetRankValue != parsedRank)
-                {
-                    var rankDelta = parsedRank - targetRankValue;
-                    targetRankValue = parsedRank;
-                    rankFlashStrength = 1f;
-                    rankFlashColor = rankDelta < 0 ? new Color(0.55f, 1f, 0.75f, 1f) : new Color(1f, 0.62f, 0.38f, 1f);
-                    rankSlideOffsetY = rankDelta < 0 ? -18f : 18f;
-                }
+                expansionTransition.Reset(targetExpansionBlend);
+                expansionBlend = targetExpansionBlend;
             }
         }
-
     }
 
     public void SetPaused(bool paused)
     {
-        if (!paused)
-        {
-            return;
-        }
-
-        OverlayViewModel currentViewModel;
         lock (sync)
         {
-            if (viewModel.Mode != OverlayMode.Hidden)
-            {
-                viewModel.Mode = OverlayMode.Expanded;
-                targetExpansionBlend = 1f;
-            }
-
-            currentViewModel = viewModel;
+            if (config.AlwaysCompact || viewModel.Mode == OverlayMode.Hidden) return;
+            // A pause before the first hit has no new score snapshot on resume.
+            targetExpansionBlend = paused || viewModel.Mode == OverlayMode.Expanded ? 1f : 0f;
+            // Resume must process the next gameplay snapshot even if the score is unchanged.
+            lastViewModelSignature = string.Empty;
+            forceWorldTextRefresh = true;
         }
-
     }
 
     public void SetWorldVisible(bool visible)
@@ -290,21 +262,6 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         RefreshBehaviourEnabled();
     }
 
-    public void SetReplayModeRenderingEnabled(bool enabled)
-    {
-        lock (sync)
-        {
-            replayModeRenderingEnabled = enabled;
-            if (enabled && viewModel.Mode != OverlayMode.Hidden)
-            {
-                viewModel.Mode = OverlayMode.Expanded;
-                expansionTransition.Reset(1d);
-                expansionBlend = 1f;
-                targetExpansionBlend = 1f;
-            }
-        }
-    }
-
     public void Clear()
     {
         lock (sync)
@@ -313,18 +270,10 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             lastViewModelSignature = string.Empty;
             showInWorld = false;
             gameplayActive = false;
-            rowAnimationOffsets.Clear();
-            hasAnimatedRankValue = false;
-            rankSlideOffsetY = 0f;
             panelStyle = null;
-            titleStyle = null;
-            rankStyle = null;
-            bodyStyle = null;
             rowStyle = null;
-            localRowStyle = null;
-            rowValueStyle = null;
+            ResetDesktopRankSlide();
             DesktopTekoTextRenderer.Clear();
-            DestroyTexture(ref localRowBackgroundTexture);
             DestroyTexture(ref desktopPanelBackgroundTexture);
             if (worldNoFailHighlightTexture != null)
             {
@@ -334,9 +283,10 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
 
             lastConfiguredScale = null;
             lastConfiguredDesktopBackgroundOpacity = null;
-            rankFlashStrength = 0f;
-            rankFlashColor = Color.white;
             expansionTransition.Reset(0d);
+            entranceProgress = 1f;
+            compactMotion.Reset();
+            fullMotion.Reset();
             expansionBlend = 0f;
             targetExpansionBlend = 0f;
             DestroyWorldFontMaterials();
@@ -344,7 +294,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             worldFontSelectionLogged = false;
             worldTextPrewarmed = false;
             noFailHighlightWaveStartTime = null;
-            replayModeRenderingEnabled = false;
+            countersPlusPositionLogged = false;
             cachedCountersPlusBaseHud = null;
             cachedCountersPlusHudWidth = 3.2f;
             cachedCountersPlusHudHeight = 0f;
@@ -358,11 +308,16 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
 
     private void OnDestroy()
     {
+        // The world panel is its own DontDestroyOnLoad root, so it must be torn down explicitly.
+        ResetWorldOverlay();
         DesktopTekoTextRenderer.Clear();
-        DestroyTexture(ref localRowBackgroundTexture);
         DestroyTexture(ref desktopPanelBackgroundTexture);
         DestroyTexture(ref worldPanelBackgroundTexture);
-        DestroyTexture(ref worldHighlightTexture);
+        DestroyTexture(ref scoreSaberDivider);
+        DestroyTexture(ref beatLeaderDivider);
+        DestroyTexture(ref scoreSaberHighlight);
+        DestroyTexture(ref beatLeaderHighlight);
+        DestroyTexture(ref nfHighlight);
         DestroyTexture(ref worldNoFailHighlightTexture);
         DestroyWorldFontMaterials();
     }
@@ -378,6 +333,13 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
 
     private void LateUpdate()
     {
+        // After a failure the panel is rebuilt from scratch; wait briefly before trying again so an
+        // error that repeats every frame does not rebuild the whole panel every frame.
+        if (Time.unscaledTime < nextWorldOverlayRebuildAllowedTime)
+        {
+            return;
+        }
+
         try
         {
             UpdateWorldOverlay();
@@ -420,6 +382,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             if (desktopOverlayWasRendering)
             {
                 desktopOverlayWasRendering = false;
+                ResetDesktopRankSlide();
                 DesktopTekoTextRenderer.Clear();
             }
         }
@@ -453,7 +416,8 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         }
 
         var previousExpansionBlend = expansionBlend;
-        UpdateRankAnimation();
+        expansionBlend = (float)expansionTransition.Advance(targetExpansionBlend, Time.unscaledDeltaTime,
+            currentViewModel.Rows.Count);
         currentForceWorldTextRefresh |= previousExpansionBlend != expansionBlend;
         if (currentCustomizationPreviewActive)
         {
@@ -483,7 +447,15 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                 worldTextPrewarmed = true;
             }
 
+            if (currentViewModel.IsPreviewLoading)
+            {
+                DrawPreviewSkeleton(currentConfig, currentViewModel);
+                return;
+            }
+
             var previewAnimationActive = HasWorldAnimationInProgress();
+            previewAnimationActive |= compactMotion.Advance(new OverlayRowWindow(currentViewModel.Rows, currentConfig.VisiblePlayerCount), Time.unscaledDeltaTime);
+            previewAnimationActive |= fullMotion.Advance(new OverlayRowWindow(currentViewModel.Rows, currentConfig.ExpandedVisiblePlayerCount), Time.unscaledDeltaTime);
             if (currentForceWorldTextRefresh || previewAnimationActive)
             {
                 var renderStarted = currentConfig.DebugLogging
@@ -575,6 +547,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
     private void RecoverWorldOverlay(string reason, string detail)
     {
         ResetWorldOverlay();
+        nextWorldOverlayRebuildAllowedTime = Time.unscaledTime + 0.5f;
         lock (sync)
         {
             forceWorldTextRefresh = true;
@@ -622,6 +595,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             if (desktopOverlayWasRendering)
             {
                 desktopOverlayWasRendering = false;
+                ResetDesktopRankSlide();
                 DesktopTekoTextRenderer.Clear();
             }
 
@@ -630,135 +604,34 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         }
 
         desktopOverlayWasRendering = true;
+        var arrival = currentCustomizationPreviewActive ? 1f : OverlayRowMotion.Entrance(entranceProgress, 0, 1);
+        if (arrival <= 0f)
+        {
+            GUI.matrix = previousMatrix;
+            return;
+        }
         var scaled = (float)Math.Max(0.5, currentConfig.DesktopOverlayScale);
         EnsureStyles(scaled, GetBackgroundOpacity01(currentConfig, expanded: true));
-        GUI.depth = -1000;
-        GUI.color = Color.white;
-        GUI.contentColor = Color.white;
-        GUI.backgroundColor = Color.white;
-
-        var useExpandedSettings = true;
-        var rect = GetPanelRect("UpperRight", scaled, currentViewModel, useExpandedSettings);
-        GUI.Box(rect, GUIContent.none, panelStyle);
-
-        var padding = 14f * scaled;
-        var y = rect.y + padding;
-        var showBigRank = currentConfig.GetShowBigRank(useExpandedSettings);
-        var bigRankScale = (float)currentConfig.GetBigRankScale(useExpandedSettings);
-        var rowScale = (float)currentConfig.GetEffectivePlayerRowScale(useExpandedSettings);
-        var showNames = currentConfig.GetShowNames(useExpandedSettings);
-        var rankHeight = showBigRank ? Mathf.Max(72f * scaled, 72f * scaled * bigRankScale) : 0f;
-        var rankGap = showBigRank ? 8f * scaled : 0f;
-        var rowHeight = 28f * scaled * rowScale;
-        var valueColumnInset = 18f * scaled;
-        var scoreSaberMode = IsScoreSaberViewModel(currentViewModel);
-        var rowGap = 1f * scaled;
-
-        if (showBigRank)
+        var oldColor = GUI.color;
+        var oldContent = GUI.contentColor;
+        var oldBackground = GUI.backgroundColor;
+        var oldDepth = GUI.depth;
+        try
         {
-            rankStyle!.fontSize = Mathf.RoundToInt(Mathf.Min(112f, 46f * scaled * bigRankScale));
-            rankStyle.normal.textColor = Color.white;
-            DrawDesktopText(
-                new Rect(rect.x + padding, y + (rankSlideOffsetY * scaled), rect.width - (padding * 2f), rankHeight + (18f * scaled)),
-                GetDisplayedRankText(currentViewModel),
-                rankStyle);
-            y += rankHeight + rankGap;
+            GUI.depth = -1000;
+            GUI.color = new Color(1f, 1f, 1f, arrival);
+            GUI.contentColor = Color.white;
+            GUI.backgroundColor = Color.white;
+            DrawDesktopLeaderboard(currentConfig, currentViewModel, scaled, currentCustomizationPreviewActive ? 1f : entranceProgress);
         }
-
-        foreach (var row in currentViewModel.Rows)
+        finally
         {
-            var isExpandedMode = true;
-            var showExpandedDetails = isExpandedMode;
-            var showPlayerCollapsedValueOnly = !isExpandedMode && row.IsLocalPlayer;
-            var rowOffset = 0f;
-            var rowX = rect.x + padding;
-            var rowY = y + rowOffset;
-            var resolvedStyle = row.IsLocalPlayer ? localRowStyle : rowStyle;
-            if (!scoreSaberMode && row.IsLocalPlayer && localRowBackgroundTexture != null && currentConfig.GetShowHighlight(useExpandedSettings))
-            {
-                GUI.DrawTexture(
-                    new Rect(rect.x + (8f * scaled), rowY + (3f * scaled), rect.width - (16f * scaled), rowHeight - (6f * scaled)),
-                    localRowBackgroundTexture,
-                    ScaleMode.StretchToFill);
-            }
-
-            var rankPrefix = row.Rank.ToString();
-            var rankBlockWidth = Math.Max(32f * scaled, MeasureWidth(localRowStyle ?? rowStyle!, rankPrefix) + (8f * scaled));
-            var rankStyleForRow = resolvedStyle;
-            if (scoreSaberMode && row.IsLocalPlayer && resolvedStyle != null)
-            {
-                rankStyleForRow = new GUIStyle(resolvedStyle)
-                {
-                    normal = { textColor = new Color32(0x00, 0xC8, 0xFF, 0xFF) }
-                };
-            }
-
-            DrawDesktopText(
-                new Rect(rowX + (1f * scaled), rowY, rankBlockWidth, rowHeight),
-                rankPrefix,
-                rankStyleForRow);
-            rowX += rankBlockWidth + (2f * scaled);
-
-            var rowName = string.IsNullOrWhiteSpace(row.PlayerName) ? (row.IsLocalPlayer ? currentViewModel.DisplayName : "Unknown Player") : row.PlayerName;
-            rowName = ClipOverlayPlayerName(rowName);
-
-            if (scoreSaberMode)
-            {
-                var scoreText = FormatScoreSaberScoreText(currentConfig, currentViewModel, row, useExpandedSettings);
-                var scoreWidth = string.IsNullOrWhiteSpace(scoreText)
-                    ? 0f
-                    : Math.Max(112f * scaled, MeasureWidth(rowValueStyle!, scoreText) + (12f * scaled));
-                var scoreRectX = rect.x + rect.width - valueColumnInset - scoreWidth;
-                var detailRect = new Rect(rowX + (2f * scaled), rowY, Math.Max(80f * scaled, scoreRectX - rowX - (32f * scaled)), rowHeight);
-                var detailText = BuildScoreSaberDesktopDetailText(currentConfig, currentViewModel, row, useExpandedSettings, showNames ? rowName : string.Empty);
-                if (!string.IsNullOrWhiteSpace(detailText))
-                {
-                    var detailStyle = new GUIStyle(resolvedStyle!)
-                    {
-                        fontSize = Mathf.RoundToInt(15f * scaled * rowScale),
-                        richText = true
-                    };
-                    DrawDesktopText(detailRect, detailText, detailStyle, preferBitmapRenderer: true);
-                }
-
-                if (!string.IsNullOrWhiteSpace(scoreText))
-                {
-                    rowValueStyle!.normal.textColor = row.IsLocalPlayer ? new Color32(0x00, 0xC8, 0xFF, 0xFF) : Color.white;
-                    DrawDesktopText(
-                        new Rect(scoreRectX, rowY, scoreWidth, rowHeight),
-                        scoreText,
-                        rowValueStyle);
-                }
-
-                y += rowHeight + rowGap;
-                continue;
-            }
-
-            var rowValueParts = BuildDesktopRowValueParts(currentConfig, currentViewModel, row, useExpandedSettings);
-            var rowValueWidth = rowValueParts.Count == 0 ? 0f : Math.Max(116f * scaled, MeasureDesktopRowValuePartsWidth(rowValueStyle!, rowValueParts, scaled) + (12f * scaled));
-            var valueRectX = rect.x + rect.width - valueColumnInset - rowValueWidth;
-            var beatLeaderDataGap = 42f * scaled;
-            var rowTextWidth = Math.Max(80f * scaled, valueRectX - rowX - beatLeaderDataGap);
-            if (showExpandedDetails && showNames)
-            {
-                DrawDesktopText(
-                    new Rect(rowX + (2f * scaled), rowY, rowTextWidth, rowHeight),
-                    rowName,
-                    resolvedStyle);
-            }
-
-            if (rowValueParts.Count > 0 && (showExpandedDetails || showPlayerCollapsedValueOnly))
-            {
-                DrawDesktopRowValues(
-                    new Rect(valueRectX, rowY, rowValueWidth, rowHeight),
-                    rowValueParts,
-                    rowValueStyle!,
-                    scaled);
-            }
-            y += rowHeight + rowGap;
+            GUI.matrix = previousMatrix;
+            GUI.color = oldColor;
+            GUI.contentColor = oldContent;
+            GUI.backgroundColor = oldBackground;
+            GUI.depth = oldDepth;
         }
-
-        GUI.matrix = previousMatrix;
     }
 
     private void EnsureWorldOverlay()
@@ -778,11 +651,16 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         worldValueLines = new TMP_Text[MaxWorldLines];
         worldRowContainers = new GameObject[MaxWorldLines];
         worldPanelBackgroundTexture = MakeTexture(WorldBackgroundTextureColor);
-        worldHighlightTexture = MakeTexture(WorldLocalHighlightColor);
+        EnsureRowTextures();
+        worldDividers = new GameObject[MaxWorldLines];
 
-        worldBackgroundObject = CreateWorldQuad("Background", worldRoot.transform, worldPanelBackgroundTexture, new Color(1f, 1f, 1f, 0.88f), -20);
-        worldHighlightObject = CreateWorldQuad("LocalHighlight", worldRoot.transform, worldHighlightTexture, Color.white, -10);
+        worldBackgroundObject = CreateWorldQuad("Background", worldRoot.transform, worldPanelBackgroundTexture, new Color(1f, 1f, 1f, 0.88f), WorldTextSortingOrder - 3);
+        worldHighlightObject = CreateWorldQuad("LocalHighlight", worldRoot.transform, beatLeaderHighlight, Color.white, WorldTextSortingOrder - 2);
         worldHighlightObject.SetActive(false);
+        if (QuadMaterialSource == "legacy")
+        {
+            logger?.Warn("world_overlay_no_glow_unavailable", $"Panel uses the {QuadMaterialSource} material; it may glow under bloom.");
+        }
 
         for (var i = 0; i < worldLines.Length; i++)
         {
@@ -790,6 +668,9 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             rowContainer.transform.SetParent(worldRoot.transform, false);
             rowContainer.transform.localPosition = Vector3.zero;
             worldRowContainers[i] = rowContainer;
+            var divider = CreateWorldQuad("Divider", rowContainer.transform, beatLeaderDivider, Color.white, WorldTextSortingOrder - 1);
+            divider.SetActive(false);
+            worldDividers[i] = divider;
 
             var lineObject = new GameObject("Line" + i);
             lineObject.transform.SetParent(rowContainer.transform, false);
@@ -801,7 +682,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             rectTransform.pivot = new Vector2(0f, 1f);
             rectTransform.sizeDelta = new Vector2(1.35f, 0.12f);
             textMesh.alignment = TextAlignmentOptions.TopLeft;
-            textMesh.fontSize = i == 1 ? WorldRankFontSize : WorldBodyFontSize;
+            textMesh.fontSize = WorldBodyFontSize;
             SetTextWrapping(textMesh, noWrap: true);
             textMesh.overflowMode = TextOverflowModes.Overflow;
             textMesh.richText = false;
@@ -844,7 +725,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             SetTextWrapping(valueText, noWrap: true);
             valueText.overflowMode = TextOverflowModes.Overflow;
             valueText.richText = true;
-            valueText.color = GetValueTextColor(isRanked: true);
+            valueText.color = Color.white;
             valueText.raycastTarget = false;
             ConfigureWorldTextRenderer(valueText);
             valueText.gameObject.SetActive(false);
@@ -862,6 +743,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             || worldLines == null
             || worldNameLines == null
             || worldValueLines == null
+            || worldDividers == null
             || worldRowContainers == null
             || worldLines.Length != MaxWorldLines
             || worldNameLines.Length != MaxWorldLines
@@ -876,6 +758,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             if (!IsUnityObjectAlive(worldLines[i])
                 || !IsUnityObjectAlive(worldNameLines[i])
                 || !IsUnityObjectAlive(worldValueLines[i])
+                || !IsUnityObjectAlive(worldDividers[i])
                 || !IsUnityObjectAlive(worldRowContainers[i]))
             {
                 return false;
@@ -889,11 +772,21 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
     {
         worldTextWidths.Clear();
         worldValueReveals.Clear();
+        // Each quad owns a material created at runtime; destroying the GameObject does not free it.
+        DestroyQuadMaterial(previewSkeleton);
+        previewSkeleton = null;
+        DestroyTexture(ref skeletonTexture);
+        DestroyQuadMaterial(worldBackgroundObject);
+        DestroyQuadMaterial(worldHighlightObject);
+        if (worldDividers != null)
+            foreach (var divider in worldDividers) DestroyQuadMaterial(divider);
         if (IsUnityObjectAlive(worldRoot))
         {
             UnityEngine.Object.Destroy(worldRoot);
         }
 
+        if (worldQuadMesh != null) UnityEngine.Object.Destroy(worldQuadMesh);
+        worldQuadMesh = null;
         worldRoot = null;
         worldLines = null;
         worldNameLines = null;
@@ -902,9 +795,23 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         worldHighlightObject = null;
         worldRowContainers = null;
         DestroyTexture(ref worldPanelBackgroundTexture);
-        DestroyTexture(ref worldHighlightTexture);
+        worldDividers = null;
         worldTextPrewarmed = false;
         forceWorldTextRefresh = true;
+    }
+
+    private static void DestroyQuadMaterial(GameObject? quad)
+    {
+        if (!IsUnityObjectAlive(quad))
+        {
+            return;
+        }
+
+        var renderer = quad!.GetComponent<MeshRenderer>();
+        if (renderer != null && renderer.sharedMaterial != null)
+        {
+            UnityEngine.Object.Destroy(renderer.sharedMaterial);
+        }
     }
 
     private static bool IsUnityObjectAlive(UnityEngine.Object? unityObject)
@@ -998,6 +905,9 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         worldRoot.transform.localScale = Vector3.one * (float)Math.Max(1.0, Math.Min(4.0, currentConfig.GetEffectiveInGameOverlayScale()));
     }
 
+    internal static readonly Pose CloseupPose = new(new Vector3(0f, 1.70f, 3.35f), Quaternion.identity);
+    internal Pose? MenuPreviewPose { get; set; }
+
     private void PositionWorldPanelForCustomizationPreview(OverlayConfig currentConfig)
     {
         if (worldRoot == null)
@@ -1010,8 +920,8 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             worldRoot.transform.SetParent(null, true);
         }
 
-        worldRoot.transform.position = new Vector3(0f, 1.70f, 3.35f);
-        worldRoot.transform.rotation = Quaternion.Euler(0f, 0f, 0f);
+        var pose = MenuPreviewPose ?? CloseupPose;
+        worldRoot.transform.SetPositionAndRotation(pose.position, pose.rotation);
         worldRoot.transform.localScale = Vector3.one * (float)Math.Max(1.0, Math.Min(4.0, currentConfig.GetEffectiveInGameOverlayScale()));
     }
 
@@ -1048,9 +958,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         }
 
         var anchor = ResolveCountersPlusAnchor(preset, hudWidth, hudHeight);
-        var origin = baseHud.position + (baseHud.forward * hudDepth);
-        origin.y = baseHud.position.y + hudHeight;
-        position = origin + (baseHud.right * anchor.x) + (Vector3.up * anchor.y);
+        position = HudPose(baseHud, anchor, hudHeight, hudDepth).position;
         rotation = baseHud.rotation;
 
         if (!countersPlusPositionLogged)
@@ -1062,6 +970,20 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         }
 
         return true;
+    }
+
+    internal static Pose ResolvePreviewPose(string preset, Transform hud, Transform combo)
+    {
+        var panel = combo.position;
+        var anchor = ResolveCountersPlusAnchor(preset, Mathf.Abs(panel.x), panel.y);
+        return HudPose(hud, anchor, panel.y, panel.z);
+    }
+
+    private static Pose HudPose(Transform baseHud, Vector2 anchor, float hudHeight, float hudDepth)
+    {
+        var origin = baseHud.position + baseHud.forward * hudDepth;
+        origin.y = baseHud.position.y + hudHeight;
+        return new Pose(origin + baseHud.right * anchor.x + Vector3.up * anchor.y, baseHud.rotation);
     }
 
     private bool TryGetCachedBaseHudPose(out Transform baseHud, out float hudWidth, out float hudHeight, out float hudDepth)
@@ -1113,7 +1035,8 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                 continue;
             }
 
-            if (behaviour.GetType().Name.IndexOf("CoreGameHUDController", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (behaviour.gameObject.activeInHierarchy && behaviour.gameObject.scene.isLoaded
+                && behaviour.GetType().Name.IndexOf("CoreGameHUDController", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 coreHud = behaviour;
                 break;
@@ -1230,8 +1153,10 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                 return true;
             case "AboveLane":
             case "AboveHighway":
-                position = new Vector3(0f, 1.34f, 2.18f);
-                rotation = Quaternion.Euler(1f, 0f, 0f);
+                // Use the same lane height and default HUD depth even before
+                // CoreGameHUDController is available, or if a replay replaces it.
+                position = new Vector3(0f, ResolveCountersPlusAnchor(normalized, 3.2f, 0f).y, 7f);
+                rotation = Quaternion.identity;
                 return true;
             case "RightSide":
                 position = new Vector3(2.12f, 1.36f, 1.08f);
@@ -1247,18 +1172,26 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
     private void ApplyWorldText(OverlayConfig currentConfig, OverlayViewModel currentViewModel)
     {
         if (worldLines == null || worldNameLines == null || worldValueLines == null) return;
+        if (previewSkeleton != null && previewSkeleton.activeSelf)
+        {
+            previewSkeleton.SetActive(false);
+            foreach (var container in worldRowContainers!) container.SetActive(true);
+        }
 
         var progress = GetEasedExpansionBlend();
-        var collapsedScale = (float)currentConfig.GetEffectivePlayerRowScale(false);
-        var expandedScale = (float)currentConfig.GetEffectivePlayerRowScale(true);
-        var rowScale = Mathf.Lerp(collapsedScale, expandedScale, progress);
-        var collapsedBigRank = currentConfig.GetShowBigRank(false);
-        var expandedBigRank = currentConfig.GetShowBigRank(true);
-        var reserveBigRank = collapsedBigRank || expandedBigRank;
-        var bigRankPresence = Mathf.Lerp(collapsedBigRank ? 1f : 0f, expandedBigRank ? 1f : 0f, progress);
-        var bigRankScale = Mathf.Lerp((float)currentConfig.GetBigRankScale(false), (float)currentConfig.GetBigRankScale(true), progress);
-        var rowStartIndex = reserveBigRank ? 1 : 0;
-        var rowCount = Math.Min(currentViewModel.Rows.Count, worldLines.Length - rowStartIndex);
+        const float rowScale = WorldRowScale;
+        var rowCount = Math.Min(currentViewModel.Rows.Count, worldLines.Length);
+        var compact = new OverlayRowWindow(currentViewModel.Rows, currentConfig.VisiblePlayerCount);
+        var full = new OverlayRowWindow(currentViewModel.Rows, currentConfig.ExpandedVisiblePlayerCount);
+        var preview = customizationPreviewActive;
+        float CompactWeight(int i) => preview ? compactMotion.Weight(i) : compact.Contains(i) ? 1f : 0f;
+        float FullWeight(int i) => preview ? fullMotion.Weight(i) : full.Contains(i) ? 1f : 0f;
+        var entrance = preview ? 1f : entranceProgress;
+        var entryWindow = currentConfig.AlwaysExpand ? full : compact;
+        float Arrival(int i) => OverlayRowMotion.Entrance(entrance, i - entryWindow.Start, entryWindow.Count);
+        float Opacity(int i) => Mathf.Lerp(CompactWeight(i), FullWeight(i), expansionTransition.RowProgress(i))
+            * Arrival(i);
+        var scoreSaber = IsScoreSaberViewModel(currentViewModel);
         var collapsedFields = new string[rowCount][];
         var expandedFields = new string[rowCount][];
         var collapsedWidths = new double[6];
@@ -1270,56 +1203,76 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             expandedFields[r] = BuildWorldFields(currentConfig, currentViewModel, row, true);
             for (var column = 0; column < 6; column++)
             {
-                var measureLine = column == 0 ? worldLines[r + rowStartIndex]
-                    : column == 1 ? worldNameLines[r + rowStartIndex] : worldValueLines[r + rowStartIndex];
-                // Measure each enabled column across the visible leaderboard, including
-                // collapsed-hidden opponents, so identical settings keep identical geometry.
-                collapsedWidths[column] = Math.Max(collapsedWidths[column], MeasureWorldText(measureLine, collapsedFields[r][column], WorldBodyFontSize * collapsedScale, richText: column >= 2));
-                expandedWidths[column] = Math.Max(expandedWidths[column], MeasureWorldText(measureLine, expandedFields[r][column], WorldBodyFontSize * expandedScale, richText: column >= 2));
+                var measureLine = column == 0 ? worldLines[r]
+                    : column == 1 ? worldNameLines[r] : worldValueLines[r];
+                var bold = scoreSaber && column != 1;
+                float ColumnWidth(string text, float scale)
+                {
+                    if (string.IsNullOrEmpty(text)) return 0f;
+                    var body = WorldBodyFontSize * scale;
+                    var size = column < 2 ? body : body * LeaderboardRowStyle.StatScale(scoreSaber);
+                    var minimum = column == 1
+                        ? MeasureWorldText(measureLine, LeaderboardRowStyle.NameSample(scoreSaber), body)
+                        : body * 0.1f * LeaderboardRowStyle.MinimumWidth(scoreSaber, column);
+                    return Math.Max(MeasureWorldText(measureLine, text, size, bold, column >= 2), minimum);
+                }
+                if (CompactWeight(r) > 0f && (column < 2 || row.IsLocalPlayer))
+                    collapsedWidths[column] = Math.Max(collapsedWidths[column], ColumnWidth(collapsedFields[r][column], rowScale));
+                if (FullWeight(r) > 0f)
+                    expandedWidths[column] = Math.Max(expandedWidths[column], ColumnWidth(expandedFields[r][column], rowScale));
             }
         }
 
-        const double padding = 0.055d;
-        var collapsedLayout = new OverlayContentLayout(collapsedWidths, 0.022d * collapsedScale, padding);
-        var expandedLayout = new OverlayContentLayout(expandedWidths, 0.022d * expandedScale, padding);
-        var rankText = GetDisplayedWorldRankText(currentViewModel);
+        const double padding = 0.045d;
+        const float em = WorldBodyFontSize * 0.1f;
+        var gap = em * LeaderboardRowStyle.StatGap(scoreSaber);
+        var nameGap = em * LeaderboardRowStyle.NameGap(scoreSaber);
+        var collapsedLayout = new OverlayContentLayout(collapsedWidths, gap * rowScale, padding, nameGap * rowScale);
+        var expandedLayout = new OverlayContentLayout(expandedWidths, gap * rowScale, padding, nameGap * rowScale);
         var collapsedWidth = (float)collapsedLayout.Width;
         var expandedWidth = (float)expandedLayout.Width;
-        if (collapsedBigRank) collapsedWidth = Mathf.Max(collapsedWidth, MeasureWorldText(worldLines[0], rankText, WorldRankFontSize * (float)currentConfig.GetBigRankScale(false), true) + (float)(2d * padding));
-        if (expandedBigRank) expandedWidth = Mathf.Max(expandedWidth, MeasureWorldText(worldLines[0], rankText, WorldRankFontSize * (float)currentConfig.GetBigRankScale(true), true) + (float)(2d * padding));
         var width = Mathf.Lerp(collapsedWidth, expandedWidth, progress);
-        var left = -collapsedWidth * 0.5f;
-        var center = left + width * 0.5f;
-        var rowSpacing = WorldLineSpacing * Mathf.Max(1f, rowScale);
-        var bigRankOffset = (rowSpacing + Mathf.Max(0f, bigRankScale - 1f) * 0.13f) * bigRankPresence;
-        var height = 0.20f + bigRankOffset + (Math.Max(rowCount, 2) * 0.078f * Mathf.Max(1f, rowScale));
-        var scoreSaber = IsScoreSaberViewModel(currentViewModel);
+        var left = -width * 0.5f;
+        const float center = 0f;
+        var statSize = WorldBodyFontSize * rowScale * LeaderboardRowStyle.StatScale(scoreSaber);
+        var rowSpacing = em * rowScale * LeaderboardRowStyle.RowPitch(scoreSaber);
+        var textY = WorldRowTextYOffset * rowScale;
+        var rowCenter = -rowSpacing * 0.5f;
+        var linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
+        var above = preview ? Mathf.Lerp(compactMotion.Above, fullMotion.Above, progress) : Mathf.Lerp(compact.Above, full.Above, progress);
+        var visibleCount = preview ? Mathf.Lerp(compactMotion.Count, fullMotion.Count, progress) : Mathf.Lerp(compact.Count, full.Count, progress);
+        // Use the center slot of each layout as the stable anchor. The window
+        // stays put when a rank change runs out of opponents above or below.
+        var anchorY = -((preview ? compactMotion.Center : currentConfig.VisiblePlayerCount / 2) + 0.5f) * rowSpacing;
+        var centerSlot = preview ? Mathf.Lerp(compactMotion.Center, fullMotion.Center, progress)
+            : Mathf.Lerp(compact.Count / 2, full.Count / 2, progress);
+        var panelTop = anchorY + (centerSlot + Mathf.Min(1f, visibleCount) * 0.5f) * rowSpacing;
+        var height = 0.05f + visibleCount * rowSpacing;
+        var highlightPresence = Mathf.Lerp(currentConfig.GetShowHighlight(false) ? 1f : 0f, currentConfig.GetShowHighlight(true) ? 1f : 0f, progress);
         if (worldBackgroundObject != null)
         {
-            SetActiveIfChanged(worldBackgroundObject, true);
+            SetActiveIfChanged(worldBackgroundObject, visibleCount > 0.001f);
             var opacity = Mathf.Lerp(GetBackgroundOpacity01(currentConfig, false), GetBackgroundOpacity01(currentConfig, true), progress);
-            ApplyWorldQuadColor(worldBackgroundObject, new Color(1f, 1f, 1f, opacity));
-            worldBackgroundObject.transform.localPosition = new Vector3(center, -(height * 0.5f) + 0.03f, WorldBackgroundZ);
+            ApplyWorldQuadColor(worldBackgroundObject, new Color(1f, 1f, 1f, opacity * OverlayRowMotion.Entrance(entrance, 0, 1)));
             worldBackgroundObject.transform.localScale = new Vector3(width, height, 1f);
         }
 
         var foundHighlight = false;
+        var measuredCenter = false;
         for (var i = 0; i < worldLines.Length; i++)
         {
             var rankLine = worldLines[i];
             var nameLine = worldNameLines[i];
             var valueLine = worldValueLines[i];
             if (worldRowContainers != null) worldRowContainers[i].transform.localPosition = Vector3.zero;
-            if (reserveBigRank && i == 0)
-            {
-                SetWorldColumn(rankLine, rankText, left + (float)padding, 0f, WorldRankFontSize * bigRankScale, new Color(1f, 1f, 1f, bigRankPresence), true);
-                ClearAndHideWorldLine(nameLine);
-                ClearAndHideWorldLine(valueLine);
-                continue;
-            }
-
-            var rowIndex = i - rowStartIndex;
-            if (rowIndex >= rowCount)
+            var divider = worldDividers![i];
+            var rowIndex = i;
+            var rowProgress = expansionTransition.RowProgress(rowIndex);
+            var rowAlpha = Opacity(rowIndex);
+            var dividerAlpha = Mathf.Min(rowAlpha, Opacity(rowIndex + 1));
+            var drawDivider = dividerAlpha > 0.001f;
+            SetActiveIfChanged(divider, drawDivider);
+            if (rowIndex >= rowCount || rowAlpha <= 0.001f)
             {
                 ClearAndHideWorldLine(rankLine);
                 ClearAndHideWorldLine(nameLine);
@@ -1330,14 +1283,51 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             var row = currentViewModel.Rows[rowIndex];
             var from = collapsedFields[rowIndex];
             var to = expandedFields[rowIndex];
-            var y = -rowSpacing * rowIndex - bigRankOffset;
-            if (worldRowContainers != null) worldRowContainers[i].transform.localPosition = new Vector3(0f, y, 0f);
-            var textY = WorldRowTextYOffset * Mathf.Max(1f, rowScale);
-            Color baseColor = scoreSaber && row.IsLocalPlayer ? new Color32(0x00, 0xC8, 0xFF, 0xFF)
-                : row.IsLocalPlayer ? Color.white : new Color(0.9f, 0.95f, 1f, 1f);
-            var rankX = left + (float)OverlayContentLayout.InterpolatePosition(collapsedLayout.Positions[0], expandedLayout.Positions[0], progress);
-            SetWorldColumn(rankLine, row.Rank.ToString(), rankX, textY, WorldBodyFontSize * rowScale, baseColor);
-            var nameAlpha = Mathf.Lerp(string.IsNullOrEmpty(from[1]) ? 0f : 1f, string.IsNullOrEmpty(to[1]) ? 0f : 1f, progress);
+            Color baseColor = scoreSaber ? new Color32(244, 246, 250, 255) : Color.white;
+            if (scoreSaber && row.IsLocalPlayer)
+                baseColor = new Color32(255, 210, 10, 255);
+            if (linear) baseColor = baseColor.linear;
+            baseColor.a = rowAlpha;
+            float ColumnX(int column, float textWidth)
+            {
+                var alignment = LeaderboardRowStyle.CenterColumn(scoreSaber, column) ? 0.5d : 1d;
+                return (float)OverlayContentLayout.InterpolatePosition(
+                    collapsedLayout.Positions[column] + alignment * (collapsedWidths[column] - textWidth),
+                    expandedLayout.Positions[column] + alignment * (expandedWidths[column] - textWidth), progress);
+            }
+            var rankX = left + ColumnX(0, MeasureWorldText(rankLine, to[0], WorldBodyFontSize * rowScale, scoreSaber));
+            SetWorldColumn(rankLine, to[0], rankX, textY, WorldBodyFontSize * rowScale, baseColor, scoreSaber);
+            // Anchor the wash and dividers to the digit's actual center, independent of TMP font metrics.
+            if (!measuredCenter)
+            {
+                measuredCenter = true;
+                rankLine.ForceMeshUpdate(ignoreActiveState: false, forceTextReparsing: true);
+                var info = rankLine.textInfo;
+                if (info.characterCount > 0)
+                {
+                    var digit = info.characterInfo[info.characterCount - 1];
+                    rowCenter = textY + (digit.topLeft.y + digit.bottomLeft.y) * 0.5f;
+                }
+            }
+            var offset = compact.Local - rowIndex + centerSlot - above;
+            var slide = entrance < 1f
+                ? OverlayRowMotion.EntranceOffset * rowSpacing * (1f - Arrival(rowIndex))
+                : row.IsLocalPlayer ? 0f : OverlayRowWindow.EntryOffset * rowSpacing * (1f - rowAlpha);
+            var y = anchorY - rowCenter + offset * rowSpacing;
+            if (worldRowContainers != null) worldRowContainers[i].transform.localPosition = new Vector3(slide, y, 0f);
+            if (drawDivider)
+            {
+                ApplyWorldQuadColor(divider, new Color(1f, 1f, 1f, dividerAlpha));
+                divider.GetComponent<MeshRenderer>().sharedMaterial.mainTexture = scoreSaber ? scoreSaberDivider : beatLeaderDivider;
+                divider.transform.localPosition = new Vector3(center, rowCenter - rowSpacing * 0.5f, -0.001f);
+                divider.transform.localScale = new Vector3(width - 0.035f, (scoreSaber ? 0.0014f : 0.0022f) * rowScale, 1f);
+            }
+            var inCompact = CompactWeight(rowIndex) > 0f;
+            var inFull = FullWeight(rowIndex) > 0f;
+            var shared = inCompact && inFull;
+            var nameAlpha = rowAlpha * (shared
+                ? Mathf.Lerp(string.IsNullOrEmpty(from[1]) ? 0f : 1f, string.IsNullOrEmpty(to[1]) ? 0f : 1f, rowProgress)
+                : (inFull ? to[1] : from[1]).Length > 0 ? 1f : 0f);
             var nameX = left + (float)OverlayContentLayout.InterpolatePosition(collapsedLayout.Positions[1], expandedLayout.Positions[1], progress);
             SetWorldColumn(nameLine, string.IsNullOrEmpty(to[1]) ? from[1] : to[1], nameX, textY, WorldBodyFontSize * rowScale, new Color(baseColor.r, baseColor.g, baseColor.b, nameAlpha));
 
@@ -1346,44 +1336,51 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                 reveal = new WorldValueReveal();
                 worldValueReveals.Add(valueLine, reveal);
                 var capturedReveal = reveal;
-                // TMP can rebuild later in the frame. Apply the mask to every fresh mesh,
-                // before upload, rather than leaving a one-frame unmasked flash.
+                // TMP can rebuild after layout. Apply colors and baseline alignment on every fresh mesh.
                 valueLine.OnPreRenderText += info => ApplyWorldValueReveal(info, capturedReveal);
             }
 
             reveal.Spans.Clear();
-            reveal.Progress = (float)OverlayContentLayout.Reveal(progress);
-            reveal.FeatherWidth = 0.009f * rowScale;
+            reveal.Linear = linear;
+            reveal.CenterY = rowCenter - textY;
             var builder = new StringBuilder();
             for (var column = 2; column < 6; column++)
             {
-                var wasVisible = row.IsLocalPlayer && !string.IsNullOrEmpty(from[column]);
-                var willBeVisible = !string.IsNullOrEmpty(to[column]);
+                var wasVisible = inCompact && row.IsLocalPlayer && !string.IsNullOrEmpty(from[column]);
+                var willBeVisible = inFull && !string.IsNullOrEmpty(to[column]);
                 if (!wasVisible && !willBeVisible) continue;
                 var columnText = willBeVisible ? to[column] : from[column];
-                var x = OverlayContentLayout.InterpolatePosition(collapsedLayout.Positions[column], expandedLayout.Positions[column], progress);
+                var x = Math.Max(0f, ColumnX(column, MeasureWorldText(valueLine, columnText, statSize, scoreSaber, richText: true)));
                 builder.Append("<pos=").Append((100d * x / width).ToString("0.#####", System.Globalization.CultureInfo.InvariantCulture)).Append("%>");
                 var spanStart = builder.Length;
                 builder.Append(columnText);
-                reveal.Spans.Add(new WorldValueSpan(spanStart, builder.Length, (float)OverlayContentLayout.FieldOpacity(wasVisible, willBeVisible, progress), !wasVisible && willBeVisible));
+                // New rows already move as a unit. On shared rows slide newly visible
+                // stats together, keeping the local rank and name in place.
+                var alpha = shared ? (float)OverlayContentLayout.FieldOpacity(wasVisible, willBeVisible, rowProgress) : 1f;
+                var shift = shared && wasVisible != willBeVisible
+                    ? rowSpacing * OverlayRowWindow.EntryOffset * (willBeVisible ? 1f - rowProgress : rowProgress) : 0f;
+                reveal.Spans.Add(new WorldValueSpan(spanStart, builder.Length, rowAlpha * alpha, shift, column == 2));
             }
 
             valueLine.richText = true;
             valueLine.rectTransform.sizeDelta = new Vector2(width, 0.12f);
-            SetWorldColumn(valueLine, builder.ToString(), left, textY, WorldBodyFontSize * rowScale, scoreSaber ? baseColor : Color.white, richText: true);
+            SetWorldColumn(valueLine, builder.ToString(), left, textY, statSize, Color.white, scoreSaber, richText: true);
             if (valueLine.gameObject.activeSelf) valueLine.ForceMeshUpdate(ignoreActiveState: false, forceTextReparsing: true);
 
-            var highlightPresence = Mathf.Lerp(currentConfig.GetShowHighlight(false) ? 1f : 0f, currentConfig.GetShowHighlight(true) ? 1f : 0f, progress);
-            if (!scoreSaber && row.IsLocalPlayer && worldHighlightObject != null && highlightPresence > 0.001f)
+            if (row.IsLocalPlayer && worldHighlightObject != null && highlightPresence > 0.001f)
             {
                 foundHighlight = true;
                 SetActiveIfChanged(worldHighlightObject, true);
-                worldHighlightObject.transform.localPosition = new Vector3(center, y - 0.034f * Mathf.Max(1f, rowScale), WorldHighlightZ);
-                worldHighlightObject.transform.localScale = new Vector3(width - 0.03f, 0.074f * Mathf.Max(1f, rowScale), 1f);
-                ApplyLocalHighlightVisual(worldHighlightObject, currentViewModel.NoFailPenaltyActive, highlightPresence);
+                worldHighlightObject.transform.localPosition = new Vector3(center + slide, y + rowCenter, WorldHighlightZ);
+                worldHighlightObject.transform.localScale = new Vector3(width - 0.03f, rowSpacing * LeaderboardRowStyle.HighlightFraction(scoreSaber), 1f);
+                ApplyLocalHighlightVisual(worldHighlightObject, currentViewModel.NoFailPenaltyActive, highlightPresence * rowAlpha, scoreSaber);
             }
         }
 
+        if (worldBackgroundObject != null)
+        {
+            worldBackgroundObject.transform.localPosition = new Vector3(center, panelTop - (height - 0.05f) * 0.5f, WorldBackgroundZ);
+        }
         if (!foundHighlight && worldHighlightObject != null) SetActiveIfChanged(worldHighlightObject, false);
     }
 
@@ -1393,7 +1390,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         var key = $"{line.font?.GetInstanceID()}|{size:R}|{bold}|{richText}|{text}";
         if (worldTextWidths.TryGetValue(key, out var width)) return width;
         line.fontSize = size;
-        line.fontStyle = bold ? FontStyles.Bold : FontStyles.Italic;
+        line.fontStyle = bold ? FontStyles.Bold | FontStyles.Italic : FontStyles.Italic;
         line.richText = richText;
         width = line.GetPreferredValues(text, float.PositiveInfinity, float.PositiveInfinity).x;
         if (worldTextWidths.Count >= 1024) worldTextWidths.Clear();
@@ -1414,73 +1411,53 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         line.fontSize = size;
         line.color = color;
         line.richText = richText;
-        line.fontStyle = bold ? FontStyles.Bold : FontStyles.Italic;
-        SetStableWorldLineText(line, text, TextAlignmentOptions.TopLeft, TextOverflowModes.Overflow, noWrap: true);
+        line.fontStyle = bold ? FontStyles.Bold | FontStyles.Italic : FontStyles.Italic;
+        // Top alignment depends on the tallest glyph (including fallback fonts
+        // and pipes in usernames). Rank and name instead share a fixed baseline.
+        SetStableWorldLineText(line, text, richText ? TextAlignmentOptions.TopLeft : TextAlignmentOptions.BaselineLeft,
+            TextOverflowModes.Overflow, noWrap: true);
     }
 
     private static string[] BuildWorldFields(OverlayConfig config, OverlayViewModel model, OverlayRowViewModel row, bool expanded)
-    {
-        var ss = IsScoreSaberViewModel(model);
-        var fields = new string[6];
-        fields[0] = row.Rank.ToString();
-        fields[1] = config.GetShowNames(expanded) ? ClipOverlayPlayerName(row.PlayerName) : string.Empty;
-        if (config.GetShowModifiers(expanded))
-        {
-            fields[ss ? 4 : 2] = ss
-                ? ColorizeRowValue("#4E4E56", string.Join("  ", NormalizeScoreSaberModifiers(row.Modifiers, includeNoFail: true).Select(modifier => $"[{modifier}]")))
-                : ColorizeRowValue("#8C8C96", BuildBeatLeaderModifierText(row.Modifiers, includeNoFail: model.NoFailPenaltyActive || !row.IsLocalPlayer));
-        }
-        if (config.GetShowAccuracy(expanded) && row.Accuracy.HasValue)
-            fields[ss ? 2 : 3] = ss ? $"(<color=#FFD52A>{FormatAccuracy(row.Accuracy.Value)}</color>)" : ColorizeRowValue("#FFA45A", FormatAccuracy(row.Accuracy.Value));
-        if (ShouldShowPpValue(config, model, expanded) && !string.IsNullOrWhiteSpace(row.ValueText))
-            fields[ss ? 3 : 4] = ss ? $"(<color=#6872E5>{FormatScoreSaberPp(row.ValueText, true)}</color>)" : ColorizeRowValue("#B75CFF", row.ValueText);
-        if (ShouldShowScoreValue(config, model, expanded))
-        {
-            var score = row.Score ?? (row.IsLocalPlayer ? model.ProjectedScore : null);
-            if (score.HasValue && (!ss || score.Value > 0)) fields[5] = ColorizeRowValue(ss && row.IsLocalPlayer ? "#00C8FF" : "#FFFFFF", score.Value.ToString("N0"));
-        }
-        return fields;
-    }
+        => LeaderboardRowStyle.Fields(config, model, row, expanded);
 
     private sealed class WorldValueReveal
     {
         public readonly List<WorldValueSpan> Spans = new();
-        public float Progress;
-        public float FeatherWidth;
+        public bool Linear;
+        public float CenterY;
     }
 
     private readonly struct WorldValueSpan
     {
-        public WorldValueSpan(int start, int end, float opacity, bool incoming)
-        { Start = start; End = end; Opacity = opacity; Incoming = incoming; }
+        public WorldValueSpan(int start, int end, float opacity, float shift, bool modifier)
+        { Start = start; End = end; Opacity = opacity; Shift = shift; Modifier = modifier; }
         public readonly int Start;
         public readonly int End;
         public readonly float Opacity;
-        public readonly bool Incoming;
+        public readonly float Shift;
+        public readonly bool Modifier;
         public bool Contains(int index) => index >= Start && index < End;
     }
 
     private static void ApplyWorldValueReveal(TMP_TextInfo info, WorldValueReveal reveal)
     {
-        var min = float.PositiveInfinity;
-        var max = float.NegativeInfinity;
+        float? modifierShift = null, statShift = null;
         for (var i = 0; i < info.characterCount; i++)
         {
             var character = info.characterInfo[i];
             if (!character.isVisible) continue;
             foreach (var span in reveal.Spans)
             {
-                if (!span.Incoming || !span.Contains(character.index)) continue;
-                var vertices = info.meshInfo[character.materialReferenceIndex].vertices;
-                for (var v = 0; v < 4; v++)
-                {
-                    min = Mathf.Min(min, vertices[character.vertexIndex + v].x);
-                    max = Mathf.Max(max, vertices[character.vertexIndex + v].x);
-                }
+                if (!span.Contains(character.index)) continue;
+                // Move each group as a unit so commas, decimals and small suffixes keep their baseline.
+                var shift = reveal.CenterY - (character.topLeft.y + character.bottomLeft.y) * 0.5f;
+                if (span.Modifier) modifierShift ??= shift;
+                else if (char.IsDigit(character.character)) statShift ??= shift;
+                break;
             }
         }
 
-        var edge = Mathf.Lerp(min - reveal.FeatherWidth, max + reveal.FeatherWidth, reveal.Progress);
         for (var i = 0; i < info.characterCount; i++)
         {
             var character = info.characterInfo[i];
@@ -1492,40 +1469,74 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                 var first = character.vertexIndex;
                 for (var v = 0; v < 4; v++)
                 {
+                    mesh.vertices[first + v].x += span.Shift;
+                    mesh.vertices[first + v].y += (span.Modifier ? modifierShift : statShift) ?? 0f;
                     var color = mesh.colors32[first + v];
+                    // World TMP passes tag colors straight to the shader as vertex data.
+                    // In a linear project the display conversion would otherwise lighten them twice.
+                    if (reveal.Linear) color = ((Color)color).linear;
                     color.a = (byte)Mathf.RoundToInt(color.a * span.Opacity);
                     mesh.colors32[first + v] = color;
-                }
-                if (span.Incoming && reveal.Progress < 1f)
-                {
-                    // Clip each horizontal edge, including its UVs, so a glyph is
-                    // uncovered left to right without stretching the hidden portion.
-                    ClipWorldGlyphEdge(mesh, first, first + 3, edge);
-                    ClipWorldGlyphEdge(mesh, first + 1, first + 2, edge);
-                    for (var v = 0; v < 4; v++)
-                    {
-                        var color = mesh.colors32[first + v];
-                        color.a = (byte)Mathf.RoundToInt(color.a * Mathf.Clamp01((edge - mesh.vertices[first + v].x) / reveal.FeatherWidth));
-                        mesh.colors32[first + v] = color;
-                    }
                 }
                 break;
             }
         }
     }
 
-    private static void ClipWorldGlyphEdge(TMP_MeshInfo mesh, int left, int right, float edge)
+    private void EnsureRowTextures()
     {
-        var a = mesh.vertices[left];
-        var b = mesh.vertices[right];
-        if (b.x <= edge) return;
-        var fraction = b.x > a.x ? Mathf.Clamp01((edge - a.x) / (b.x - a.x)) : 0f;
-        mesh.vertices[right] = a + (b - a) * fraction;
-        mesh.uvs0[right] = mesh.uvs0[left] + (mesh.uvs0[right] - mesh.uvs0[left]) * fraction;
-        mesh.uvs2[right] = mesh.uvs2[left] + (mesh.uvs2[right] - mesh.uvs2[left]) * fraction;
+        if (scoreSaberDivider != null) return;
+        scoreSaberDivider = MakeDivider(new Color(1f, 1f, 1f, 0.17f), false);
+        beatLeaderDivider = MakeDivider(new Color(0.40f, 0.60f, 1f, 0.55f), true);
+        scoreSaberHighlight = MakeRowWash(ScoreSaberWash, true, 0.18f);
+        beatLeaderHighlight = MakeRowWash(BeatLeaderWash, false);
+        nfHighlight = MakeRowWash(WorldNoFailHighlightColor, true);
     }
 
-    private void ApplyLocalHighlightVisual(GameObject highlightObject, bool noFailPenaltyActive, float opacity)
+    private static Texture2D MakeDivider(Color tint, bool feather)
+    {
+        const int width = 128;
+        var texture = new Texture2D(width, 1, TextureFormat.RGBA32, false) { wrapMode = TextureWrapMode.Clamp };
+        for (var i = 0; i < width; i++)
+        {
+            var color = tint;
+            var edge = Math.Min(i, width - 1 - i) / (float)width;
+            color.a *= Mathf.Clamp01(edge * (feather ? 7f : 55f));
+            texture.SetPixel(i, 0, color);
+        }
+        texture.Apply(false, true);
+        return texture;
+    }
+
+    private static Texture2D MakeRowWash(Color tint, bool rounded, float skew = 0f)
+    {
+        const int width = 512, height = 48;
+        var texture = new Texture2D(width, height, TextureFormat.RGBA32, false) { wrapMode = TextureWrapMode.Clamp };
+        var pixels = new Color32[width * height];
+        for (var y = 0; y < height; y++)
+        for (var x = 0; x < width; x++)
+        {
+            var color = tint;
+            var dx = Math.Min(x, width - 1 - x);
+            var dy = Math.Min(y, height - 1 - y);
+            if (rounded)
+            {
+                // ScoreSaber's ImageView has a 0.9-unit corner on a 5.8-unit high, skewed fill.
+                var radius = skew == 0f ? 6f : height * 0.9f / 5.8f;
+                var edge = Math.Min(x - skew * y, width - 1 - x - skew * (height - 1 - y));
+                var u = Math.Max(0f, radius - edge);
+                var v = Math.Max(0f, radius - dy);
+                color.a *= Mathf.Clamp01(radius + 0.5f - Mathf.Sqrt(u * u + v * v));
+            }
+            else color.a *= Mathf.Clamp01(dx / 45f);
+            pixels[y * width + x] = color;
+        }
+        texture.SetPixels32(pixels);
+        texture.Apply(false, true);
+        return texture;
+    }
+
+    private void ApplyLocalHighlightVisual(GameObject highlightObject, bool noFailPenaltyActive, float opacity, bool scoreSaber)
     {
         var renderer = highlightObject.GetComponent<MeshRenderer>();
         if (renderer == null || renderer.sharedMaterial == null)
@@ -1533,26 +1544,22 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             return;
         }
 
-        if (!noFailPenaltyActive || !noFailHighlightWaveStartTime.HasValue)
-        {
-            renderer.sharedMaterial.mainTexture = worldHighlightTexture;
-            renderer.sharedMaterial.color = new Color(1f, 1f, 1f, opacity);
-            return;
-        }
+        var elapsed = noFailHighlightWaveStartTime.HasValue ? Time.time - noFailHighlightWaveStartTime.Value : NoFailHighlightWaveSeconds;
+        var wave = noFailPenaltyActive && elapsed < NoFailHighlightWaveSeconds;
+        renderer.sharedMaterial.mainTexture = wave
+            ? UpdateNoFailHighlightTexture(Mathf.Clamp01(elapsed / NoFailHighlightWaveSeconds), scoreSaber)
+            : scoreSaber ? scoreSaberHighlight : beatLeaderHighlight;
 
-        var elapsed = Time.time - noFailHighlightWaveStartTime.Value;
-        if (elapsed >= NoFailHighlightWaveSeconds)
-        {
-            renderer.sharedMaterial.mainTexture = worldHighlightTexture;
-            renderer.sharedMaterial.color = new Color(1f, 1f, 1f, opacity);
-            return;
-        }
-
-        renderer.sharedMaterial.mainTexture = UpdateNoFailHighlightTexture(Mathf.Clamp01(elapsed / NoFailHighlightWaveSeconds));
-        renderer.sharedMaterial.color = new Color(1f, 1f, 1f, opacity);
+        // ScoreSaber uses a 10% gold UI wash. A world mesh blends in linear light, where
+        // a 0.10 contribution over black displays as 35% brightness. Match the UI contribution
+        // without changing the desktop texture or the opacity of the No Fail flash.
+        var strength = scoreSaber && QualitySettings.activeColorSpace == ColorSpace.Linear
+            ? Mathf.GammaToLinearSpace(ScoreSaberWash.a) / ScoreSaberWash.a : 1f;
+        if (wave) strength = Mathf.Lerp(strength, 1f, Mathf.Sin(elapsed / NoFailHighlightWaveSeconds * Mathf.PI));
+        renderer.sharedMaterial.color = new Color(1f, 1f, 1f, opacity * strength);
     }
 
-    private Texture2D UpdateNoFailHighlightTexture(float phase)
+    private Texture2D UpdateNoFailHighlightTexture(float phase, bool scoreSaber)
     {
         const int Width = 64;
         if (worldNoFailHighlightTexture == null)
@@ -1572,7 +1579,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             var t = Width <= 1 ? 0f : (float)x / (Width - 1);
             var intensity = Mathf.Clamp01(1f - (Mathf.Abs(t - center) / 0.22f));
             intensity *= Mathf.Sin(phase * Mathf.PI);
-            pixels[x] = Color.Lerp(WorldLocalHighlightColor, WorldNoFailHighlightColor, intensity);
+            pixels[x] = Color.Lerp(scoreSaber ? ScoreSaberWash : BeatLeaderWash, WorldNoFailHighlightColor, intensity);
         }
 
         worldNoFailHighlightTexture.SetPixels(pixels);
@@ -1721,25 +1728,9 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         }
     }
 
-    private static string ClipOverlayPlayerName(string name)
-    {
-        const int MaxNameLength = 15;
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return string.Empty;
-        }
-
-        var trimmed = name.Trim();
-        if (trimmed.Equals("built with Codex", StringComparison.OrdinalIgnoreCase))
-        {
-            return trimmed;
-        }
-
-        return trimmed.Length > MaxNameLength
-            ? trimmed.Substring(0, MaxNameLength - 3) + "..."
-            : trimmed;
-    }
-
+    // Player names come from the leaderboards, so a name like "<color=#00000000>x" must not be parsed
+    // as a tag by the desktop renderers (IMGUI rich text and the GDI colour-tag parser). A zero-width
+    // space after each "<" breaks tag matching without changing how the name looks.
     private static void ConfigureWorldTextRenderer(TMP_Text line)
     {
         var renderer = line.GetComponent<MeshRenderer>();
@@ -1769,7 +1760,6 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         lastConfiguredScale = scale;
         lastConfiguredDesktopBackgroundOpacity = backgroundOpacity;
         var titleFont = ResolvePreferredFont(Mathf.RoundToInt(19 * scale), FontStyle.Bold);
-        var rankFont = ResolvePreferredFont(Mathf.RoundToInt(43 * scale), FontStyle.Bold);
         var bodyFont = ResolvePreferredFont(Mathf.RoundToInt(14 * scale), FontStyle.Italic);
         var rowFont = ResolvePreferredFont(Mathf.RoundToInt(19 * scale), FontStyle.BoldAndItalic);
 
@@ -1782,31 +1772,6 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                 background = desktopPanelBackgroundTexture
             }
         };
-        titleStyle = new GUIStyle(GUI.skin.label)
-        {
-            font = titleFont,
-            fontSize = Mathf.RoundToInt(19 * scale),
-            fontStyle = SafeGuiFontStyle(titleFont, FontStyle.Bold),
-            alignment = TextAnchor.MiddleLeft,
-            normal = { textColor = new Color(0.55f, 0.9f, 1f, 1f) }
-        };
-        rankStyle = new GUIStyle(GUI.skin.label)
-        {
-            font = rankFont,
-            fontSize = Mathf.RoundToInt(43 * scale),
-            fontStyle = SafeGuiFontStyle(rankFont, FontStyle.Bold),
-            alignment = TextAnchor.MiddleLeft,
-            normal = { textColor = Color.white }
-        };
-        bodyStyle = new GUIStyle(GUI.skin.label)
-        {
-            font = bodyFont,
-            fontSize = Mathf.RoundToInt(14 * scale),
-            fontStyle = SafeGuiFontStyle(bodyFont, FontStyle.Italic),
-            normal = { textColor = new Color(0.86f, 0.9f, 0.94f, 1f) },
-            clipping = TextClipping.Overflow,
-            wordWrap = false
-        };
         rowStyle = new GUIStyle(GUI.skin.label)
         {
             font = rowFont,
@@ -1817,19 +1782,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             clipping = TextClipping.Clip,
             wordWrap = false
         };
-        rowValueStyle = new GUIStyle(rowStyle)
-        {
-            alignment = TextAnchor.MiddleRight,
-            normal = { textColor = GetValueTextColor(isRanked: true) },
-            richText = true
-        };
-        localRowStyle = new GUIStyle(rowStyle)
-        {
-            normal = { textColor = Color.white },
-            fontStyle = SafeGuiFontStyle(rowFont, FontStyle.BoldAndItalic)
-        };
-        localRowBackgroundTexture = MakeTexture(new Color32(0x2B, 0x0F, 0x40, 0xFF));
-        LogDesktopFontSelectionOnce(titleFont, rankFont, bodyFont, rowFont);
+        LogDesktopFontSelectionOnce(titleFont, bodyFont, rowFont);
     }
 
     private static FontStyle SafeGuiFontStyle(Font? font, FontStyle desired)
@@ -2161,7 +2114,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
     private static bool IsTekoOsFontName(string? name)
     {
         return !string.IsNullOrWhiteSpace(name)
-            && name.Trim().StartsWith("Teko", StringComparison.OrdinalIgnoreCase);
+            && name!.Trim().StartsWith("Teko", StringComparison.OrdinalIgnoreCase);
     }
 
     private void LogDesktopFontSelectionOnce(params Font?[] fonts)
@@ -2205,127 +2158,6 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         }
     }
 
-    private static IReadOnlyList<DesktopRowValuePart> BuildDesktopRowValueParts(
-        OverlayConfig currentConfig,
-        OverlayViewModel currentViewModel,
-        OverlayRowViewModel row,
-        bool expanded)
-    {
-        var parts = new List<DesktopRowValuePart>();
-        if (currentConfig.GetShowModifiers(expanded) && !string.IsNullOrWhiteSpace(row.Modifiers))
-        {
-            var modifierText = BuildBeatLeaderModifierText(row.Modifiers, includeNoFail: currentViewModel.NoFailPenaltyActive || !row.IsLocalPlayer);
-            if (!string.IsNullOrWhiteSpace(modifierText))
-            {
-                parts.Add(new DesktopRowValuePart(modifierText, new Color32(0x8C, 0x8C, 0x96, 0xFF)));
-            }
-        }
-
-        if (currentConfig.GetShowAccuracy(expanded) && row.Accuracy.HasValue)
-        {
-            parts.Add(new DesktopRowValuePart(FormatAccuracy(row.Accuracy.Value), new Color32(0xFF, 0xA4, 0x5A, 0xFF)));
-        }
-
-        var showPp = ShouldShowPpValue(currentConfig, currentViewModel, expanded);
-        var showScore = ShouldShowScoreValue(currentConfig, currentViewModel, expanded);
-        if (showPp && !string.IsNullOrWhiteSpace(row.ValueText))
-        {
-            parts.Add(new DesktopRowValuePart(row.ValueText, new Color32(0xB7, 0x5C, 0xFF, 0xFF)));
-        }
-
-        if (showScore && (expanded || row.IsLocalPlayer))
-        {
-            var score = row.Score ?? (row.IsLocalPlayer ? currentViewModel.ProjectedScore : null);
-            if (score.HasValue)
-            {
-                parts.Add(new DesktopRowValuePart(score.Value.ToString("N0"), Color.white));
-            }
-        }
-
-        return parts;
-    }
-
-    private static float MeasureDesktopRowValuePartsWidth(
-        GUIStyle style,
-        IReadOnlyList<DesktopRowValuePart> parts,
-        float scale)
-    {
-        if (parts.Count == 0)
-        {
-            return 0f;
-        }
-
-        var gap = DesktopRowValueGap(scale);
-        var width = 0f;
-        for (var i = 0; i < parts.Count; i++)
-        {
-            width += MeasureWidth(style, parts[i].Text);
-            if (i > 0)
-            {
-                width += gap;
-            }
-        }
-
-        return width;
-    }
-
-    private static void DrawDesktopRowValues(
-        Rect rect,
-        IReadOnlyList<DesktopRowValuePart> parts,
-        GUIStyle style,
-        float scale)
-    {
-        if (parts.Count == 0 || rect.width <= 1f)
-        {
-            return;
-        }
-
-        var gap = DesktopRowValueGap(scale);
-        var x = rect.xMax;
-        var previousColor = style.normal.textColor;
-        var previousAlignment = style.alignment;
-        style.alignment = TextAnchor.MiddleRight;
-        for (var i = parts.Count - 1; i >= 0; i--)
-        {
-            var part = parts[i];
-            var partWidth = Math.Min(MeasureWidth(style, part.Text) + (4f * scale), Math.Max(1f, x - rect.x));
-            x -= partWidth;
-            if (x < rect.x)
-            {
-                x = rect.x;
-            }
-
-            style.normal.textColor = part.Color;
-            DrawDesktopText(new Rect(x, rect.y, partWidth, rect.height), part.Text, style);
-            x -= gap;
-            if (x <= rect.x)
-            {
-                break;
-            }
-        }
-
-        style.normal.textColor = previousColor;
-        style.alignment = previousAlignment;
-    }
-
-    private static float DesktopRowValueGap(float scale)
-    {
-        return 0.875f * scale;
-    }
-
-    private readonly struct DesktopRowValuePart
-    {
-        public DesktopRowValuePart(string text, Color color)
-        {
-            Text = text;
-            Color = color;
-        }
-
-        public string Text { get; }
-
-        public Color Color { get; }
-    }
-
     private static void DrawDesktopText(Rect rect, string text, GUIStyle? style, bool preferBitmapRenderer = true)
     {
         if (preferBitmapRenderer && style != null && DesktopTekoTextRenderer.TryDraw(rect, text, style))
@@ -2336,113 +2168,11 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         GUI.Label(rect, text, style);
     }
 
-    private sealed class PanelMetrics
-    {
-        public float Width { get; set; }
-
-        public float Height { get; set; }
-
-        public float Padding { get; set; }
-
-        public float TitleHeight { get; set; }
-
-        public float RankHeight { get; set; }
-
-        public float ModifierHeight { get; set; }
-
-        public float RowHeight { get; set; }
-
-        public float TitleGap { get; set; }
-
-        public float RankGap { get; set; }
-
-        public float RowsTop { get; set; }
-    }
-
-    private PanelMetrics MeasurePanelMetrics(float scale, OverlayViewModel viewModel, bool useExpandedSettings = true)
-    {
-        OverlayConfig currentConfig;
-        lock (sync)
-        {
-            currentConfig = config;
-        }
-        EnsureStyles(scale, GetBackgroundOpacity01(currentConfig, useExpandedSettings));
-
-        var padding = 14f * scale;
-        var titleGap = 0f;
-        var showBigRank = currentConfig.GetShowBigRank(useExpandedSettings);
-        var bigRankScale = (float)currentConfig.GetBigRankScale(useExpandedSettings);
-        var rowScale = (float)currentConfig.GetEffectivePlayerRowScale(useExpandedSettings);
-        var showNames = currentConfig.GetShowNames(useExpandedSettings);
-        var rankGap = showBigRank ? 8f * scale : 0f;
-        var titleHeight = 0f;
-        var rankHeight = showBigRank ? Mathf.Max(72f * scale, 72f * scale * bigRankScale) : 0f;
-        var modifierHeight = 0f;
-        var rowHeight = 28f * scale * rowScale;
-        var rowsTop = padding + titleHeight + titleGap + rankHeight + rankGap;
-        var contentHeight = rowsTop + (rowHeight * viewModel.Rows.Count) + padding;
-        var maxRowWidth = DesktopPanelBaseWidth * scale;
-        foreach (var row in viewModel.Rows)
-        {
-            var rankText = row.Rank.ToString();
-            var nameText = showNames
-                ? ClipOverlayPlayerName(string.IsNullOrWhiteSpace(row.PlayerName) ? (row.IsLocalPlayer ? viewModel.DisplayName : "Unknown Player") : row.PlayerName)
-                : string.Empty;
-            if (IsScoreSaberViewModel(viewModel))
-            {
-                nameText = BuildScoreSaberPlainDetailText(currentConfig, viewModel, row, useExpandedSettings, nameText);
-            }
-
-            var valueParts = IsScoreSaberViewModel(viewModel)
-                ? Array.Empty<DesktopRowValuePart>()
-                : BuildDesktopRowValueParts(currentConfig, viewModel, row, useExpandedSettings);
-            var rowStyleForMeasure = row.IsLocalPlayer ? (localRowStyle ?? rowStyle) : rowStyle;
-            var rankWidth = Math.Max(32f * scale, MeasureWidth(rowStyleForMeasure!, rankText) + (8f * scale));
-            var nameWidth = MeasureWidth(rowStyleForMeasure!, nameText) + (8f * scale);
-            var valueWidth = IsScoreSaberViewModel(viewModel)
-                ? string.IsNullOrWhiteSpace(FormatScoreSaberScoreText(currentConfig, viewModel, row, useExpandedSettings))
-                    ? 0f
-                    : Math.Max(112f * scale, MeasureWidth(rowValueStyle!, FormatScoreSaberScoreText(currentConfig, viewModel, row, useExpandedSettings)) + (12f * scale))
-                : valueParts.Count == 0 ? 0f : Math.Max(116f * scale, MeasureDesktopRowValuePartsWidth(rowValueStyle!, valueParts, scale) + (12f * scale));
-            var rowTotalWidth = (padding * 2f) + rankWidth + nameWidth + valueWidth + (16f * scale);
-            if (rowTotalWidth > maxRowWidth)
-            {
-                maxRowWidth = rowTotalWidth;
-            }
-        }
-
-        var fixedWidth = Math.Min(Screen.width - (24f * scale), Math.Max(DesktopPanelBaseWidth * scale, maxRowWidth));
-
-        return new PanelMetrics
-        {
-            Width = fixedWidth,
-            Height = Math.Min(Screen.height - (24f * scale), contentHeight),
-            Padding = padding,
-            TitleHeight = titleHeight,
-            RankHeight = rankHeight,
-            ModifierHeight = modifierHeight,
-            RowHeight = rowHeight,
-            TitleGap = titleGap,
-            RankGap = rankGap,
-            RowsTop = rowsTop
-        };
-    }
-
-    private static float MeasureWidth(GUIStyle style, string text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return 0f;
-        }
-
-        return style.CalcSize(new GUIContent(text)).x;
-    }
-
     private static class DesktopTekoTextRenderer
     {
         private const int MaxCachedTextTextures = 96;
-        private static readonly Dictionary<string, Texture2D> Cache = new(StringComparer.Ordinal);
-        private static readonly Queue<string> CacheOrder = new();
+        private static readonly Dictionary<DesktopTextureKey, Texture2D> Cache = new();
+        private static readonly Queue<DesktopTextureKey> CacheOrder = new();
         private static readonly object Sync = new();
         private static System.Drawing.Text.PrivateFontCollection? regularCollection;
         private static System.Drawing.Text.PrivateFontCollection? semiBoldCollection;
@@ -2467,15 +2197,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             var height = Mathf.Max(1, Mathf.CeilToInt(rect.height));
             var fontSize = Mathf.Max(1, style.fontSize);
             var color = style.normal.textColor;
-            var key = string.Join(
-                "|",
-                text,
-                width.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                height.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                fontSize.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                style.fontStyle.ToString(),
-                style.alignment.ToString(),
-                ColorUtility.ToHtmlStringRGBA(color));
+            DesktopTextureKey key = (text, width, height, fontSize, style.richText, style.fontStyle, style.alignment, color);
 
             Texture2D? texture;
             lock (Sync)
@@ -2494,10 +2216,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                 }
             }
 
-            var previousColor = GUI.color;
-            GUI.color = Color.white;
             GUI.DrawTexture(rect, texture, ScaleMode.StretchToFill, alphaBlend: true);
-            GUI.color = previousColor;
             return true;
         }
 
@@ -2550,7 +2269,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                 using var graphics = System.Drawing.Graphics.FromImage(bitmap);
                 graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                 using var font = CreateDrawingFont(style);
-                if (TryParseRichColorSegments(text, style.normal.textColor, out var segments))
+                if (style.richText && TryParseRichColorSegments(text, style.normal.textColor, out var segments))
                 {
                     width = MeasureSegmentsWidth(graphics, font, segments) + (GetEdgePadding(style) * 2f);
                 }
@@ -2622,9 +2341,15 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                     graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                     graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
                     graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    // The bundled Teko faces are upright. Match TMP's synthetic italic slant.
+                    if ((style.fontStyle is FontStyle.Italic or FontStyle.BoldAndItalic) && !font.Italic)
+                    {
+                        using var shear = new System.Drawing.Drawing2D.Matrix(1, 0, -0.17f, 1, height * 0.085f, 0);
+                        graphics.Transform = shear;
+                    }
                     var edgePadding = GetEdgePadding(style);
                     var drawWidth = Math.Max(1f, width - (edgePadding * 2f));
-                    if (TryParseRichColorSegments(text, color, out var segments))
+                    if (style.richText && TryParseRichColorSegments(text, color, out var segments))
                     {
                         DrawRichColorSegments(graphics, font, segments, style, edgePadding, drawWidth, height);
                     }
@@ -2636,14 +2361,32 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
                     }
                 }
 
-                var pixels = new Color32[width * height];
-                for (var y = 0; y < height; y++)
+                // Copy the bitmap in one block. Bitmap.GetPixel is a native GDI+ call per pixel,
+                // which stalls the main thread (and VR frames) for every new string drawn.
+                var rowBytes = width * 4;
+                var raw = new byte[rowBytes * height];
+                var bounds = new System.Drawing.Rectangle(0, 0, width, height);
+                var bitmapData = bitmap.LockBits(bounds, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                try
                 {
-                    for (var x = 0; x < width; x++)
+                    for (var y = 0; y < height; y++)
                     {
-                        var pixel = bitmap.GetPixel(x, height - y - 1);
-                        pixels[(y * width) + x] = new Color32(pixel.R, pixel.G, pixel.B, pixel.A);
+                        // GDI+ rows run top-down; Unity textures run bottom-up.
+                        var sourceRow = IntPtr.Add(bitmapData.Scan0, (height - y - 1) * bitmapData.Stride);
+                        System.Runtime.InteropServices.Marshal.Copy(sourceRow, raw, y * rowBytes, rowBytes);
                     }
+                }
+                finally
+                {
+                    bitmap.UnlockBits(bitmapData);
+                }
+
+                // Format32bppArgb stores each pixel as B, G, R, A bytes.
+                var pixels = new Color32[width * height];
+                for (var i = 0; i < pixels.Length; i++)
+                {
+                    var offset = i * 4;
+                    pixels[i] = new Color32(raw[offset + 2], raw[offset + 1], raw[offset], raw[offset + 3]);
                 }
 
                 var texture = new Texture2D(width, height, TextureFormat.RGBA32, mipChain: false);
@@ -2822,233 +2565,7 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         }
     }
 
-    private Rect GetPanelRect(string preset, float scale, OverlayViewModel viewModel, bool useExpandedSettings = true)
-    {
-        var metrics = MeasurePanelMetrics(scale, viewModel, useExpandedSettings);
-        var width = metrics.Width;
-        var height = metrics.Height;
-        var margin = 28f * scale;
-        var normalizedPreset = string.IsNullOrWhiteSpace(preset) ? "UpperRight" : preset.Trim();
-
-        if (normalizedPreset.Equals("Center", StringComparison.OrdinalIgnoreCase))
-        {
-            return new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
-        }
-
-        var x = normalizedPreset.IndexOf("Left", StringComparison.OrdinalIgnoreCase) >= 0
-            ? margin
-            : Screen.width - width - margin;
-        var y = normalizedPreset.IndexOf("Lower", StringComparison.OrdinalIgnoreCase) >= 0
-            ? Screen.height - height - margin
-            : margin;
-
-        return new Rect(x, y, width, height);
-    }
-
-    private static string StripRichText(string text)
-    {
-        return string.IsNullOrWhiteSpace(text)
-            ? string.Empty
-            : Regex.Replace(text, "</?(?:color|size)(?:=[^>]+)?>", string.Empty, RegexOptions.IgnoreCase);
-    }
-
-    private static string FormatAccuracy(double accuracy)
-    {
-        var percent = accuracy <= 1.0001d ? accuracy * 100d : accuracy;
-        percent = Math.Max(0d, Math.Min(100d, percent));
-        return percent.ToString("0.00") + "%";
-    }
-
-    private static string ColorizeRowValue(string color, string text)
-    {
-        return string.IsNullOrWhiteSpace(text) ? string.Empty : $"<color={color}>{text}</color>";
-    }
-
-    private static bool IsScoreSaberViewModel(OverlayViewModel viewModel)
-    {
-        return string.Equals(viewModel.SourceName, "ScoreSaber", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string BuildScoreSaberDesktopDetailText(
-        OverlayConfig currentConfig,
-        OverlayViewModel currentViewModel,
-        OverlayRowViewModel row,
-        bool expanded,
-        string playerName)
-    {
-        var baseColor = row.IsLocalPlayer ? "#00C8FF" : null;
-        return BuildScoreSaberDetailText(currentConfig, currentViewModel, row, expanded, playerName, smallPp: false, separator: ScoreSaberDesktopDetailSeparator, baseColor: baseColor);
-    }
-
-    private static string BuildScoreSaberPlainDetailText(
-        OverlayConfig currentConfig,
-        OverlayViewModel currentViewModel,
-        OverlayRowViewModel row,
-        bool expanded,
-        string playerName)
-    {
-        return StripRichText(BuildScoreSaberDetailText(currentConfig, currentViewModel, row, expanded, playerName, smallPp: false, separator: "   "));
-    }
-
-    private static string BuildScoreSaberDetailText(
-        OverlayConfig currentConfig,
-        OverlayViewModel currentViewModel,
-        OverlayRowViewModel row,
-        bool expanded,
-        string playerName,
-        bool smallPp,
-        string separator,
-        string? baseColor = null)
-    {
-        var parts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(playerName))
-        {
-            parts.Add(ColorizeRichText(playerName, baseColor));
-        }
-
-        if (currentConfig.GetShowAccuracy(expanded) && row.Accuracy.HasValue)
-        {
-            parts.Add($"{ColorizeRichText("(", baseColor)}<color=#FFD52A>{FormatAccuracy(row.Accuracy.Value)}</color>{ColorizeRichText(")", baseColor)}");
-        }
-
-        if (ShouldShowPpValue(currentConfig, currentViewModel, expanded) && !string.IsNullOrWhiteSpace(row.ValueText))
-        {
-            parts.Add($"{ColorizeRichText("(", baseColor)}<color=#6872E5>{FormatScoreSaberPp(row.ValueText, smallPp)}</color>{ColorizeRichText(")", baseColor)}");
-        }
-
-        if (currentConfig.GetShowModifiers(expanded))
-        {
-            foreach (var modifier in NormalizeScoreSaberModifiers(row.Modifiers, includeNoFail: true))
-            {
-                parts.Add($"<color=#4E4E56>[{modifier}]</color>");
-            }
-        }
-
-        return string.Join(separator, parts);
-    }
-
-    private static string ColorizeRichText(string text, string? color)
-    {
-        return string.IsNullOrWhiteSpace(color) ? text : $"<color={color}>{text}</color>";
-    }
-
-    private static string FormatScoreSaberPp(string valueText, bool smallPp)
-    {
-        if (string.IsNullOrWhiteSpace(valueText))
-        {
-            return string.Empty;
-        }
-
-        var trimmed = valueText.Trim();
-        if (!trimmed.EndsWith("pp", StringComparison.OrdinalIgnoreCase))
-        {
-            return trimmed;
-        }
-
-        var number = trimmed.Substring(0, trimmed.Length - 2).Trim();
-        return smallPp
-            ? $"{number}<size=60%>pp</size>"
-            : number + "pp";
-    }
-
-    private static string FormatScoreSaberScoreText(OverlayConfig currentConfig, OverlayViewModel currentViewModel, OverlayRowViewModel row, bool expanded)
-    {
-        if (!ShouldShowScoreValue(currentConfig, currentViewModel, expanded))
-        {
-            return string.Empty;
-        }
-
-        if (!expanded && !row.IsLocalPlayer)
-        {
-            return string.Empty;
-        }
-
-        var score = row.Score ?? (row.IsLocalPlayer ? currentViewModel.ProjectedScore : null);
-        return score.HasValue && score.Value > 0
-            ? score.Value.ToString("#,0", System.Globalization.CultureInfo.InvariantCulture)
-            : string.Empty;
-    }
-
-    private static string BuildBeatLeaderModifierText(string modifiers, bool includeNoFail)
-    {
-        var displayModifiers = BeatLeaderModifierPolicy.GetDisplayModifiers(SplitModifierText(modifiers), includeNoFail);
-        return displayModifiers.Count == 0
-            ? string.Empty
-            : string.Join(",", displayModifiers);
-    }
-
-    private static IReadOnlyList<string> SplitModifierText(string modifiers)
-    {
-        if (string.IsNullOrWhiteSpace(modifiers))
-        {
-            return Array.Empty<string>();
-        }
-
-        return modifiers
-            .Split(new[] { ',', ';', ' ', '+' }, StringSplitOptions.RemoveEmptyEntries)
-            .ToList();
-    }
-
-    private static IReadOnlyList<string> NormalizeScoreSaberModifiers(string modifiers, bool includeNoFail)
-    {
-        if (string.IsNullOrWhiteSpace(modifiers))
-        {
-            return Array.Empty<string>();
-        }
-
-        var tokens = modifiers
-            .Split(new[] { ',', ';', ' ', '+' }, StringSplitOptions.RemoveEmptyEntries)
-            .Select(NormalizeScoreSaberModifierToken)
-            .Where(modifier => !string.IsNullOrWhiteSpace(modifier))
-            .Where(modifier => !string.Equals(modifier, "ZM", StringComparison.OrdinalIgnoreCase))
-            .Where(modifier => includeNoFail || !string.Equals(modifier, "NF", StringComparison.OrdinalIgnoreCase))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        return tokens.Count == 0 ? Array.Empty<string>() : tokens!;
-    }
-
-    private static string NormalizeScoreSaberModifierToken(string modifier)
-    {
-        var token = modifier.Trim().ToUpperInvariant().Replace(" ", string.Empty).Replace("-", string.Empty).Replace("_", string.Empty);
-        return token switch
-        {
-            "NOFAIL" or "NOFAILON0ENERGY" => "NF",
-            "SLOWER" or "SLOWERSONG" => "SS",
-            "NOBOMBS" => "NB",
-            "NOWALLS" or "NOOBSTACLES" => "NO",
-            "NOARROWS" or "NONOTES" => "NA",
-            "DISAPPEARINGARROWS" => "DA",
-            "FASTER" or "FASTERSONG" => "FS",
-            "SUPERFAST" or "SUPERFASTSONG" or "SFS" => "SF",
-            "GHOSTNOTES" => "GN",
-            "PRO" or "PROMODE" => "PM",
-            "SMALLNOTES" or "SMALLCUBES" => "SC",
-            "STRICTANGLES" => "SA",
-            "ZEN" or "ZENMODE" => "ZM",
-            _ => token
-        };
-    }
-
-    private static bool ShouldShowPpValue(OverlayConfig currentConfig, OverlayViewModel currentViewModel, bool expanded)
-    {
-        return currentViewModel.SupportsPp
-            && currentConfig.GetShowPp(expanded)
-            && !IsBeatLeaderUnrankedViewModel(currentViewModel);
-    }
-
-    private static bool ShouldShowScoreValue(OverlayConfig currentConfig, OverlayViewModel currentViewModel, bool expanded)
-    {
-        return currentConfig.DynamicPpScore
-            && currentConfig.GetShowPp(expanded)
-            && (!currentViewModel.SupportsPp || IsBeatLeaderUnrankedViewModel(currentViewModel))
-            || currentConfig.GetShowScore(expanded);
-    }
-
-    private static bool IsBeatLeaderUnrankedViewModel(OverlayViewModel currentViewModel)
-    {
-        return !currentViewModel.IsRanked
-            && !IsScoreSaberViewModel(currentViewModel);
-    }
+    private static bool IsScoreSaberViewModel(OverlayViewModel model) => LeaderboardRowStyle.IsScoreSaber(model);
 
     private static Texture2D MakeTexture(Color color)
     {
@@ -3073,29 +2590,36 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         }
     }
 
-    private static GameObject CreateWorldQuad(string name, Transform parent, Texture2D? texture, Color color, int sortingOrder)
+    private GameObject CreateWorldQuad(string name, Transform parent, Texture2D? texture, Color color, int sortingOrder)
     {
-        var quad = GameObject.CreatePrimitive(PrimitiveType.Quad);
-        quad.name = name;
+        // World panels have no CanvasRenderer to provide UI vertex colors or clipping data.
+        // Supply an explicit white stream on a shared, collider-free mesh.
+        if (worldQuadMesh == null)
+        {
+            worldQuadMesh = new Mesh
+            {
+                name = "BeatRelay row",
+                vertices = new[] { new Vector3(-.5f, -.5f), new Vector3(-.5f, .5f), new Vector3(.5f, .5f), new Vector3(.5f, -.5f) },
+                uv = new[] { Vector2.zero, Vector2.up, Vector2.one, Vector2.right },
+                colors = new[] { Color.white, Color.white, Color.white, Color.white },
+                triangles = new[] { 0, 1, 2, 0, 2, 3 }
+            };
+            worldQuadMesh.RecalculateNormals();
+        }
+        var quad = new GameObject(name);
         quad.transform.SetParent(parent, false);
-        var renderer = quad.GetComponent<MeshRenderer>();
+        quad.AddComponent<MeshFilter>().sharedMesh = worldQuadMesh;
+        var renderer = quad.AddComponent<MeshRenderer>();
         renderer.sharedMaterial = CreateWorldQuadMaterial(texture, color);
         renderer.sortingOrder = sortingOrder;
         return quad;
     }
 
+    internal static string QuadMaterialSource { get; private set; } = "none";
+
     private static Material CreateWorldQuadMaterial(Texture2D? texture, Color color)
     {
-        var shader = Shader.Find("Unlit/Transparent")
-            ?? Shader.Find("Sprites/Default")
-            ?? Shader.Find("Legacy Shaders/Transparent/Diffuse")
-            ?? Shader.Find("Standard");
-        if (shader == null)
-        {
-            throw new InvalidOperationException("Could not resolve a Unity shader for the overlay quad.");
-        }
-
-        var material = new Material(shader);
+        var material = CreateNoGlowQuadMaterial() ?? CreateLegacyQuadMaterial();
         material.color = color;
         if (texture != null)
         {
@@ -3111,87 +2635,35 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         return material;
     }
 
-    private static string ValueOrFallback(string preferred, string fallback)
+    private static Material? CreateNoGlowQuadMaterial()
     {
-        if (!string.IsNullOrWhiteSpace(preferred))
-        {
-            return preferred;
-        }
-
-        return string.IsNullOrWhiteSpace(fallback) ? "--" : fallback;
+        // Custom/CustomUI depends on the game's canvas state. Use a standalone UI shader
+        // for MeshRenderers and leave the framebuffer alpha (Beat Saber's bloom mask) alone.
+        var shader = Shader.Find("UI/Default") ?? Canvas.GetDefaultCanvasMaterial()?.shader;
+        if (shader == null) return null;
+        var material = new Material(shader) { name = "BeatRelay_Quad_RGB" };
+        material.SetFloat("_ColorMask", (float)(UnityEngine.Rendering.ColorWriteMask.All
+            & ~UnityEngine.Rendering.ColorWriteMask.Alpha));
+        material.SetFloat("_StencilComp", (float)UnityEngine.Rendering.CompareFunction.Always);
+        material.DisableKeyword("UNITY_UI_CLIP_RECT");
+        material.DisableKeyword("UNITY_UI_ALPHACLIP");
+        QuadMaterialSource = "UIDefaultRgb";
+        return material;
     }
 
-    private void UpdateRankAnimation()
+    private static Material CreateLegacyQuadMaterial()
     {
-        expansionBlend = (float)expansionTransition.Advance(
-            targetExpansionBlend,
-            Time.unscaledDeltaTime);
-
-        if (hasAnimatedRankValue)
+        var shader = Shader.Find("Unlit/Transparent")
+            ?? Shader.Find("Sprites/Default")
+            ?? Shader.Find("Legacy Shaders/Transparent/Diffuse")
+            ?? Shader.Find("Standard");
+        if (shader == null)
         {
-            animatedRankValue = Mathf.Lerp((float)animatedRankValue, targetRankValue, Time.unscaledDeltaTime * 9f);
-            if (Math.Abs(animatedRankValue - targetRankValue) <= 0.05d)
-            {
-                animatedRankValue = targetRankValue;
-            }
-
-            rankSlideOffsetY = Mathf.Lerp(rankSlideOffsetY, 0f, Time.unscaledDeltaTime * 10f);
-            if (Mathf.Abs(rankSlideOffsetY) <= 0.05f)
-            {
-                rankSlideOffsetY = 0f;
-            }
-
-            rankFlashStrength = Mathf.MoveTowards(rankFlashStrength, 0f, Time.unscaledDeltaTime * 1.75f);
+            throw new InvalidOperationException("Could not resolve a Unity shader for the overlay quad.");
         }
 
-        var keys = rowAnimationOffsets.Keys.ToList();
-        foreach (var key in keys)
-        {
-            var offset = Mathf.Lerp(rowAnimationOffsets[key], 0f, Time.unscaledDeltaTime * 11f);
-            if (Mathf.Abs(offset) <= 0.2f)
-            {
-                rowAnimationOffsets.Remove(key);
-                continue;
-            }
-
-            rowAnimationOffsets[key] = offset;
-        }
-    }
-
-    private void UpdateRowOrderAnimations(IReadOnlyList<OverlayRowViewModel> previousRows, IReadOnlyList<OverlayRowViewModel> nextRows)
-    {
-        if (previousRows.Count == 0 || nextRows.Count == 0)
-        {
-            return;
-        }
-
-        var previousIndices = new Dictionary<string, int>(StringComparer.Ordinal);
-        for (var i = 0; i < previousRows.Count; i++)
-        {
-            previousIndices[BuildRowKey(previousRows[i])] = i;
-        }
-
-        for (var i = 0; i < nextRows.Count; i++)
-        {
-            var key = BuildRowKey(nextRows[i]);
-            if (!previousIndices.TryGetValue(key, out var previousIndex))
-            {
-                continue;
-            }
-
-            var indexOffset = previousIndex - i;
-            if (indexOffset != 0)
-            {
-                rowAnimationOffsets[key] = indexOffset * 22f;
-                continue;
-            }
-
-            var previousRow = previousRows[previousIndex];
-            if (previousRow.Rank != nextRows[i].Rank)
-            {
-                rowAnimationOffsets[key] = Math.Sign(previousRow.Rank - nextRows[i].Rank) * 22f;
-            }
-        }
+        QuadMaterialSource = "legacy";
+        return new Material(shader);
     }
 
     private bool HasWorldAnimationInProgress()
@@ -3204,16 +2676,6 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
         return expansionBlend;
     }
 
-    private static string BuildRowKey(OverlayRowViewModel row)
-    {
-        if (!string.IsNullOrWhiteSpace(row.PlayerId))
-        {
-            return row.PlayerId.Trim().ToLowerInvariant();
-        }
-
-        return row.PlayerName.Trim().ToLowerInvariant();
-    }
-
     private static string BuildViewModelSignature(OverlayViewModel viewModel, OverlayConfig currentConfig)
     {
         if (viewModel == null)
@@ -3223,8 +2685,8 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
 
         var expanded = viewModel.Mode == OverlayMode.Expanded;
         var showAccuracy = currentConfig.GetShowAccuracy(expanded);
-        var showPp = ShouldShowPpValue(currentConfig, viewModel, expanded);
-        var showScore = ShouldShowScoreValue(currentConfig, viewModel, expanded);
+        var showPp = LeaderboardRowStyle.ShowPp(currentConfig, viewModel, expanded);
+        var showScore = currentConfig.GetShowScore(expanded);
         var builder = new StringBuilder(256);
         builder.Append((int)viewModel.Mode).Append('|')
             .Append(currentConfig.GetShowNames(expanded)).Append('|')
@@ -3233,9 +2695,6 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
             .Append(showScore).Append('|')
             .Append(currentConfig.GetShowModifiers(expanded)).Append('|')
             .Append(currentConfig.GetShowHighlight(expanded)).Append('|')
-            .Append(currentConfig.GetShowBigRank(expanded)).Append('|')
-            .Append(currentConfig.GetBigRankScale(expanded).ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append('|')
-            .Append(currentConfig.GetPlayerRowScale(expanded).ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append('|')
             .Append(currentConfig.GetBackgroundOpacity(expanded).ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append('|')
             .Append(viewModel.DisplayName).Append('|')
             .Append(viewModel.RankText).Append('|')
@@ -3266,104 +2725,5 @@ public sealed class InGameOverlayRenderer : MonoBehaviour
 
         return builder.ToString();
     }
-
-    private static bool TryParseNumericRank(string rankText, out int rank)
-    {
-        rank = 0;
-        if (string.IsNullOrWhiteSpace(rankText) || !rankText.StartsWith("#", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        return int.TryParse(rankText.Substring(1), out rank) && rank > 0;
-    }
-
-    private string GetDisplayedRankText(OverlayViewModel currentViewModel)
-    {
-        if (TryResolveLiveRank(currentViewModel, out var resolvedRank))
-        {
-            if (hasAnimatedRankValue)
-            {
-                return "#" + Math.Max(1, (int)Math.Round(animatedRankValue, MidpointRounding.AwayFromZero)).ToString();
-            }
-
-            return "#" + resolvedRank.ToString();
-        }
-
-        if (hasAnimatedRankValue)
-        {
-            return "#" + Math.Max(1, (int)Math.Round(animatedRankValue, MidpointRounding.AwayFromZero)).ToString();
-        }
-
-        if (TryParseNumericRank(currentViewModel.RankText, out var parsed))
-        {
-            return "#" + parsed.ToString();
-        }
-
-        return ValueOrFallback(currentViewModel.RankText, currentViewModel.MessageText);
-    }
-
-    private string GetDisplayedWorldRankText(OverlayViewModel currentViewModel)
-    {
-        if (TryResolveLiveRank(currentViewModel, out var resolvedRank))
-        {
-            return "#" + resolvedRank.ToString();
-        }
-
-        if (TryParseNumericRank(currentViewModel.RankText, out var parsed))
-        {
-            return "#" + parsed.ToString();
-        }
-
-        return ValueOrFallback(currentViewModel.RankText, currentViewModel.MessageText);
-    }
-
-    private static bool TryResolveLiveRank(OverlayViewModel currentViewModel, out int rank)
-    {
-        rank = 0;
-        var localRow = currentViewModel.Rows.FirstOrDefault(row => row.IsLocalPlayer && row.Rank > 0);
-        if (localRow != null)
-        {
-            rank = localRow.Rank;
-            return true;
-        }
-
-        return TryParseNumericRank(currentViewModel.RankText, out rank);
-    }
-
-    private Color GetRankColor()
-    {
-        if (rankFlashStrength <= 0f)
-        {
-            return Color.white;
-        }
-
-        return Color.Lerp(Color.white, rankFlashColor, rankFlashStrength);
-    }
-
-    private static Color GetValueTextColor(bool isRanked)
-    {
-        return isRanked
-            ? new Color32(0xA0, 0x50, 0xF0, 0xFF)
-            : Color.white;
-    }
-
-    private static Color GetRowValueTextColor(OverlayConfig currentConfig, OverlayViewModel currentViewModel, OverlayRowViewModel row, bool expanded)
-    {
-        if (ShouldShowScoreValue(currentConfig, currentViewModel, expanded)
-            && row.IsLocalPlayer
-            && currentViewModel.ProjectedScore.HasValue)
-        {
-            return Color.white;
-        }
-
-        if (currentConfig.GetShowAccuracy(expanded) && row.Accuracy.HasValue)
-        {
-            return new Color32(0xFF, 0xB3, 0x2E, 0xFF);
-        }
-
-        return GetValueTextColor(currentViewModel.IsRanked);
-    }
-
 }
 #endif

@@ -21,7 +21,7 @@ namespace BeatRelay;
 public sealed class Plugin
 {
     public const string Name = "BeatRelay";
-    public const string Version = "0.1.1";
+    public const string Version = "1.0.0";
 
     private static Plugin? instance;
 
@@ -53,7 +53,6 @@ public sealed class Plugin
         this.configManager = configManager;
         this.logger = logger;
         instance = this;
-        WriteBootstrapTrace("base_ctor");
     }
 
     public static Plugin? Instance => instance;
@@ -75,26 +74,18 @@ public sealed class Plugin
     public void Init(IPA.Logging.Logger ipaLogger)
     {
         logger ??= new BsipaOverlayLogger(ipaLogger);
-        WriteBootstrapTrace("init_method_enter");
     }
 
     [OnStart]
 #endif
     public void OnApplicationStart()
     {
-        WriteBootstrapTrace("on_start_enter");
         try
         {
             logger ??= CreateDefaultLogger();
             configManager ??= CreateDefaultConfigManager();
             config = configManager.LoadOrCreate();
             logger = new ConfigurableOverlayLogger(logger, config.DebugLogging);
-            logger.Info("plugin_init", $"{Name} {Version} init received from BSIPA.");
-            IsStarted = true;
-
-            logger.Info(
-                "plugin_startup",
-                $"{Name} {Version} started. Enabled={config.Enabled}; UpdateIntervalSeconds={config.UpdateIntervalSeconds}; Desktop={config.EnableDesktopOverlay}.");
 #if NETFRAMEWORK
             runtimeCoordinator = new BeatSaberRuntimeCoordinator(config, logger);
             overlayCustomizerMenuManagerObject = new GameObject("BeatRelay.CustomizerMenuManager");
@@ -104,12 +95,12 @@ public sealed class Plugin
             sessionLogger = new BeatSaberSessionLogger(logger);
             sessionLogger.Install();
 #endif
-            WriteBootstrapTrace("on_start_exit");
+            IsStarted = true;
+            logger.Info("plugin_startup", $"{Name} {Version} started. Enabled={config.Enabled}.");
         }
         catch (Exception ex)
         {
-            WriteBootstrapTrace("on_start_exception");
-            WriteBootstrapTrace(ex.ToString());
+            logger?.Error("plugin_start_failed", ex.ToString());
             throw;
         }
     }
@@ -119,13 +110,11 @@ public sealed class Plugin
 #endif
     public void OnApplicationQuit()
     {
-        WriteBootstrapTrace("on_exit_enter");
         if (!IsStarted)
         {
             return;
         }
 
-        logger?.Info("plugin_shutdown", $"{Name} stopped.");
 #if NETFRAMEWORK
         overlayCustomizerMenuManager?.Shutdown();
         overlayCustomizerMenuManager = null;
@@ -141,7 +130,6 @@ public sealed class Plugin
         runtimeCoordinator = null;
 #endif
         IsStarted = false;
-        WriteBootstrapTrace("on_exit_after_shutdown");
     }
 
     private static ConfigManager CreateDefaultConfigManager()
@@ -175,11 +163,6 @@ public sealed class Plugin
 #else
         return AppContext.BaseDirectory;
 #endif
-    }
-
-    private static void WriteBootstrapTrace(string stage)
-    {
-        // Bootstrap tracing is disabled; runtime diagnostics use the configured logger.
     }
 
 }

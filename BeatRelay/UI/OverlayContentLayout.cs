@@ -9,7 +9,7 @@ public sealed class OverlayContentLayout
     public double[] Positions { get; }
     public double Width { get; }
 
-    public OverlayContentLayout(IReadOnlyList<double> widths, double gap, double padding)
+    public OverlayContentLayout(IReadOnlyList<double> widths, double gap, double padding, double? nameGap = null)
     {
         Positions = new double[widths.Count];
         var cursor = padding;
@@ -18,7 +18,7 @@ public sealed class OverlayContentLayout
         {
             Positions[i] = double.NaN;
             if (widths[i] <= 0d) continue;
-            if (hasColumn) cursor += gap;
+            if (hasColumn) cursor += i == 1 ? nameGap ?? gap : gap;
             Positions[i] = cursor;
             cursor += widths[i];
             hasColumn = true;
@@ -34,13 +34,9 @@ public sealed class OverlayContentLayout
         return collapsed + ((expanded - collapsed) * progress);
     }
 
-    public static double Reveal(double expansion) => Math.Max(0d, Math.Min(1d, (expansion - 0.15d) / 0.85d));
-
     public static double FieldOpacity(bool collapsed, bool expanded, double expansion)
     {
-        if (collapsed && expanded) return 1d;
-        if (!collapsed) return expanded && Reveal(expansion) > 0d ? 1d : 0d;
-        var t = Math.Max(0d, Math.Min(1d, expansion / 0.45d));
-        return 1d - (t * t * (3d - (2d * t)));
+        if (collapsed == expanded) return collapsed ? 1d : 0d;
+        return expanded ? expansion : 1d - expansion;
     }
 }

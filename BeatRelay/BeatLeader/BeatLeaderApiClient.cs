@@ -89,8 +89,8 @@ public sealed class BeatLeaderApiClient : IBeatLeaderApiClient
         }
 
         response.Container.SourceName = "BeatLeader";
-        response.Container.RankByPp ??= true;
-        response.Container.SupportsPp ??= true;
+        // The v3 scores endpoint can omit the entire container. Let the cache
+        // resolve PP from ranked status and positive PP rows on all loaded pages.
         if (!response.Container.MaxScore.HasValue)
         {
             response.Container.MaxScore = response.Data

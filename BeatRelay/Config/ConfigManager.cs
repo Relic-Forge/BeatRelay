@@ -40,6 +40,9 @@ public sealed class ConfigManager
 
         var json = File.ReadAllText(ConfigPath);
         var config = JsonConvert.DeserializeObject<OverlayConfig>(json, SerializerSettings) ?? new OverlayConfig();
+        // A fixed layout or an intentionally hidden list should retain its old size.
+        if (!json.Contains("\"ExpandedVisiblePlayerCount\"") && (config.AlwaysExpand || config.VisiblePlayerCount == 0))
+            config.ExpandedVisiblePlayerCount = config.VisiblePlayerCount;
         config.Normalize(!json.Contains("\"ScaleSemanticsVersion\""));
         Save(config);
         return config;

@@ -3,7 +3,7 @@
   <PropertyGroup>
     <TargetFrameworks>netstandard2.1;net48</TargetFrameworks>
     <AssemblyName>BeatRelay</AssemblyName>
-    <Version>0.1.1</Version>
+    <Version>1.0.0</Version>
     <RootNamespace>BeatRelay</RootNamespace>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -41,6 +41,30 @@
     </Reference>
     <Reference Include="UnityEngine">
       <HintPath>$(BeatSaberManagedDir)\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.Addressables">
+      <HintPath>$(BeatSaberManagedDir)\Unity.Addressables.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.ResourceManager">
+      <HintPath>$(BeatSaberManagedDir)\Unity.ResourceManager.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>$(BeatSaberManagedDir)\UnityEngine.PhysicsModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.AnimationModule">
+      <HintPath>$(BeatSaberManagedDir)\UnityEngine.AnimationModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.DirectorModule">
+      <HintPath>$(BeatSaberManagedDir)\UnityEngine.DirectorModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="HMRendering">
+      <HintPath>$(BeatSaberManagedDir)\HMRendering.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="UnityEngine.CoreModule">
@@ -118,11 +142,7 @@
 
   <Target Name="CopyPluginToBeatSaber" AfterTargets="Build" Condition="'$(TargetFramework)' == 'net48' and '$(InstallToBeatSaber)' != 'false' and Exists('$(BeatSaberPluginsDir)')">
     <MakeDir Directories="$(BeatSaberPluginsDir)" />
-    <MakeDir Directories="$(BeatSaberLibsDir)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(BeatSaberPluginsDir)" SkipUnchangedFiles="true" />
-    <Copy SourceFiles="@(ReferenceCopyLocalPaths)" DestinationFolder="$(BeatSaberLibsDir)" SkipUnchangedFiles="true" />
-    <Delete Files="$(BeatSaberPluginsDir)\BeatRelay.manifest" Condition="Exists('$(BeatSaberPluginsDir)\BeatRelay.manifest')" />
-    <Delete Files="$(BeatSaberPluginsDir)\manifest.json" Condition="Exists('$(BeatSaberPluginsDir)\manifest.json')" />
   </Target>
 
 </Project>

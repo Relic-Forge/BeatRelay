@@ -1,74 +1,48 @@
 # BeatRelay
 
-BeatRelay is a PC Beat Saber mod that shows your projected leaderboard placement while you play. It is built for players who want a clean, readable in-game overlay that keeps rank context visible without turning the whole run into a spreadsheet.
+See your estimated rank on the map as you play.
 
-BeatRelay supports both BeatLeader and ScoreSaber, including source selection from the mod settings.
+BeatRelay compares your run with BeatLeader or ScoreSaber scores for the same map and difficulty.
 
-This release targets **Beat Saber 1.40.8 on Windows PC**. Newer versions will be added eventually.
+**Beat Saber 1.40.8 · PC** · [Download the latest release](https://github.com/Relic-Forge/BeatRelay/releases/latest)
 
-![BeatRelay in gameplay, showing BeatLeader and ScoreSaber modes](docs/images/BeatRelay-showcase.gif)
+![BeatLeader loads the first scores and shows the desktop overlay, ScoreSaber expands during a break, and a miss drops the BeatLeader rank.](docs/images/BeatRelay-showcase.gif)
 
 ## Features
 
-- Live projected leaderboard rank during gameplay.
-- BeatLeader and ScoreSaber leaderboard support.
-- In-game overlay with familiar Counters+ position presets.
-- Optional desktop overlay for recording, streaming, or other means.
-- Collapsed and expanded display modes that react to breaks/blank space in maps.
-- Customizable visible player count, row details, scale, opacity, and everything inbetween.
-- Separate display controls for compact and expanded overlay states.
-- Background leaderboard discovery so the overlay can refine nearby ranks over time.
-
-## Dependencies
-
-BeatRelay depends on:
-
-- BSIPA
-- BeatSaberMarkupLanguage
-
-BeatRelay needs no libraries; it uses the Newtonsoft.Json that ships with Beat Saber.
+- **Live leaderboard**: Compare your accuracy, PP, and score with the players above and below you.
+- **Leaderboards**: Choose BeatLeader or ScoreSaber (and its realms, like PPv3).
+- **Automatic expansion**: Keep the overlay compact during gameplay and show more players during breaks and pauses.
+- **Desktop overlay**: Give viewers a separate leaderboard that uses your Breaks layout and animates rank changes.
 
 ## Installation
 
-Install BeatRelay like a normal Beat Saber mod:
+BeatRelay only needs **BSIPA** and **BeatSaberMarkupLanguage (BSML)** to run on 1.40.8. The BeatRelay ZIP contains only `Plugins/BeatRelay.dll`.
 
-1. Close Beat Saber and install the required dependencies for 1.40.8.
-2. Extract the zip then place `BeatRelay.dll` into your game's `Plugins` folder, or drag the zip into BSManager's **Mods** section and it will handle the install too
-3. Start Beat Saber and open BeatRelay from the mod menu.
+1. Close Beat Saber and [download the latest BeatRelay ZIP](https://github.com/Relic-Forge/BeatRelay/releases/latest).
+2. In BSManager, open your installation's **Mods** tab and drag the ZIP into it. For a manual install, extract the ZIP into the folder containing `Beat Saber.exe`.
+3. Start Beat Saber and open **BeatRelay** from the mod menu.
 
-Your existing settings in `UserData` are preserved when updating.
+**Upgrading from 0.1.1**: BeatRelay migrates your settings on first launch and removes the retired Big Rank and Dynamic PP/Score preferences. Back up `UserData/BeatRelay.json` first if you plan to roll back (but why would you?). Leave existing files in `Libs` alone since other mods may use them.
 
-## Configuration
+## Frequently asked questions
 
-BeatRelay can be configured from its in-game settings page.
+### Do I need BeatLeader or ScoreSaber installed?
 
-- `Leaderboard source` switches between BeatLeader and ScoreSaber.
-- `Update interval` controls how often the live overlay refreshes.
-- `Visible players` changes how many nearby leaderboard rows are shown.
-- `Position preset` moves the overlay between familiar in-game locations.
-- `Desktop overlay` enables or disables the overlay drawn in the desktop game window.
-- ... and more
+No. BeatRelay reads leaderboard data directly over the internet. You only need the corresponding leaderboard installed to submit scores.
 
-## Notes
+### Why does my rank sometimes take a moment to settle?
 
-BeatRelay projects your final leaderboard position from the current stats and the leaderboard data it has available. On very large leaderboards, or while the mod is still discovering the relevant rank range, the projected rank may become more accurate as more data is loaded.
+If your accuracy changes quickly or you skip ahead in a replay, BeatRelay may need to load more scores to find your new rank. This can take longer on popular maps.
 
-Some maps, leaderboard sources, modifiers, or score states may expose less information than others. BeatRelay will still try to show the best available estimate.
+### Does the preview show my Counters+ layout?
 
-## FAQ
+If you have Counters+ installed, **Preview in game** shows its built-in counters in their configured positions. Third-party counters aren't included in the preview.
 
-### Why not make it a Custom Counter?
+### Can BeatRelay trigger rate limits?
 
-Early in development, Counters+ integration caused a few small but frustrating problems: UI could end up in a half-broken state, settings did not always apply properly, and the overlay was more limited than intended.
-
-BeatRelay instead reuses the position presets you already know and love (from Counters+), while keeping the overlay purpose-built enough to give it the power it deserves.
-
-### Can BeatRelay rate limit me on ScoreSaber or BeatLeader?
-
-Normal use should be fine. BeatRelay has built-in request pacing, so it is not trying to spam leaderboard APIs.
-
-The update interval mostly controls how often the overlay refreshes, but setting it very low can make BeatRelay check for leaderboard data more often. Leaving it near the default is the safest choice.
+It can, but it usually doesn't happen. BeatRelay already spaces out leaderboard requests. The **Update rate** setting under **Extra** controls how often the overlay refreshes. A shorter interval can lead to more frequent requests.
 
 ## License
 
-BeatRelay is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+BeatRelay is available under the [MIT License](LICENSE).

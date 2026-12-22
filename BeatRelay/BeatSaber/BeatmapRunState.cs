@@ -40,7 +40,8 @@ public sealed class BeatmapRunState
 
     public double BreakWindowEndTimeSeconds { get; set; }
 
-    public bool HasUpcomingScorableNote { get; set; }
+    // An absent timeline hint must not be interpreted as the end of the map.
+    public bool HasUpcomingScorableNote { get; set; } = true;
 
     public double SecondsUntilNextScorableNote { get; set; } = double.PositiveInfinity;
 

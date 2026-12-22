@@ -13,10 +13,10 @@ public static class ScoreSaberModifierPolicy
         ["NB"] = -0.10d,
         ["NO"] = -0.05d,
         ["NA"] = -0.30d,
-        ["DA"] = 0.07d,
+        ["DA"] = 0.02d,
         ["FS"] = 0.08d,
-        ["SF"] = 0.10d,
-        ["GN"] = 0.11d
+        ["SF"] = 0d,
+        ["GN"] = 0.04d
     };
 
     public static bool TryResolveScoreModifierMultipliers(
@@ -24,35 +24,37 @@ public static class ScoreSaberModifierPolicy
         bool includeNoFailPenalty,
         bool allowPositiveModifiers,
         out double positiveMultiplier,
-        out double negativeMultiplier)
+        out double negativeMultiplier,
+        IReadOnlyDictionary<string, double>? realmValues = null)
     {
         positiveMultiplier = 1d;
         negativeMultiplier = 1d;
-        var normalized = GetScoringModifiers(activeModifiers, includeNoFailPenalty, allowPositiveModifiers);
+        var normalized = GetDisplayModifiers(activeModifiers, includeNoFailPenalty);
         if (normalized.Count == 0)
         {
             return false;
         }
 
+        var total = 1d;
         foreach (var modifier in normalized)
         {
-            if (!ModifierValues.TryGetValue(modifier, out var value))
+            if ((realmValues == null || !realmValues.TryGetValue(modifier, out var value))
+                && !ModifierValues.TryGetValue(modifier, out value))
             {
                 continue;
             }
 
-            if (value > 0d)
+            if (value > 0 && !allowPositiveModifiers)
             {
-                positiveMultiplier += value;
+                continue;
             }
-            else if (value < 0d)
-            {
-                negativeMultiplier += value;
-            }
+
+            total += value;
         }
 
-        negativeMultiplier = Math.Max(0d, negativeMultiplier);
-        return Math.Abs(positiveMultiplier - 1d) > 0.0001d || Math.Abs(negativeMultiplier - 1d) > 0.0001d;
+        positiveMultiplier = Math.Max(1d, total);
+        negativeMultiplier = Math.Max(0d, Math.Min(1d, total));
+        return Math.Abs(total - 1d) > 0.0001d;
     }
 
     public static IReadOnlyList<string> GetDisplayModifiers(IReadOnlyList<string>? activeModifiers, bool includeNoFail)
@@ -71,23 +73,6 @@ public static class ScoreSaberModifierPolicy
             .ToList()!;
     }
 
-    private static IReadOnlyList<string> GetScoringModifiers(IReadOnlyList<string>? activeModifiers, bool includeNoFailPenalty, bool allowPositiveModifiers)
-    {
-        if (activeModifiers == null || activeModifiers.Count == 0)
-        {
-            return Array.Empty<string>();
-        }
-
-        return activeModifiers
-            .Select(NormalizeModifierToken)
-            .Where(modifier => !string.IsNullOrWhiteSpace(modifier))
-            .Where(modifier => !string.Equals(modifier, "NF", StringComparison.OrdinalIgnoreCase) || includeNoFailPenalty)
-            .Where(modifier => ModifierValues.ContainsKey(modifier!))
-            .Where(modifier => allowPositiveModifiers || ModifierValues[modifier!] <= 0d)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList()!;
-    }
-
     private static string? NormalizeModifierToken(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -95,7 +80,7 @@ public static class ScoreSaberModifierPolicy
             return null;
         }
 
-        var token = value.Trim().ToUpperInvariant().Replace(" ", string.Empty).Replace("-", string.Empty).Replace("_", string.Empty);
+        var token = value!.Trim().ToUpperInvariant().Replace(" ", string.Empty).Replace("-", string.Empty).Replace("_", string.Empty);
         return token switch
         {
             "NOFAIL" or "NOFAILON0ENERGY" => "NF",
@@ -105,7 +90,7 @@ public static class ScoreSaberModifierPolicy
             "NOARROWS" or "NONOTES" => "NA",
             "DISAPPEARINGARROWS" => "DA",
             "FASTER" or "FASTERSONG" => "FS",
-            "SUPERFAST" or "SUPERFASTSONG" => "SF",
+            "SUPERFAST" or "SUPERFASTSONG" or "SFS" => "SF",
             "GHOSTNOTES" => "GN",
             "PRO" or "PROMODE" => "PM",
             "SMALLNOTES" or "SMALLCUBES" => "SC",

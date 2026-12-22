@@ -35,6 +35,10 @@ public sealed class LeaderboardSessionCache
 
     public bool UsesScoreSaberPpCurve { get; private set; }
 
+    public PpCurve? Curve { get; set; }
+
+    public IReadOnlyDictionary<string, double>? ScoreSaberModifierValues { get; private set; }
+
     public bool PositiveModifiers { get; private set; }
 
     public string LeaderboardStatus { get; private set; } = string.Empty;
@@ -46,6 +50,9 @@ public sealed class LeaderboardSessionCache
     public double? StarRating { get; private set; }
 
     public int? MaxScore { get; private set; }
+
+    // Keep map metadata separate from estimates inferred from leaderboard rows.
+    public int? ReportedMaxScore { get; private set; }
 
     public int? EffectiveMaxScore
     {
@@ -86,6 +93,8 @@ public sealed class LeaderboardSessionCache
 
     public double NegativeScoreModifierMultiplier { get; private set; } = 1d;
 
+    internal double BeatLeaderNoFailPenalty { get; set; } = 0.5d;
+
     public IReadOnlyDictionary<int, BeatLeaderScoreRow> ScoresByRank => scoresByRank;
 
     public IReadOnlyCollection<int> FetchedPages => fetchedPages;
@@ -118,9 +127,18 @@ public sealed class LeaderboardSessionCache
             throw new ArgumentException("Leaderboard response is missing a leaderboard ID.", nameof(response));
         }
 
+        if (LeaderboardId.Length > 0 && (RealmId != response.Container.RealmId ||
+            !string.Equals(LeaderboardId, response.Container.LeaderboardId, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException("Page belongs to a different leaderboard or realm.", nameof(response));
+        }
+
+        ScoreSaberModifierValues = response.Container.ScoreSaberModifierValues;
         LeaderboardId = response.Container.LeaderboardId!;
         SourceName = string.IsNullOrWhiteSpace(response.Container.SourceName) ? "BeatLeader" : response.Container.SourceName.Trim();
-        Ranked = response.Container.Ranked;
+        // A v3 page of only failed runs may omit the container and contain
+        // no positive PP. Keep ranked status established by the map or earlier pages.
+        Ranked = response.Container.Ranked || (Ranked && SourceName == "BeatLeader");
         RankByPp = response.Container.RankByPp.GetValueOrDefault(Ranked);
         SupportsPp = response.Container.SupportsPp.GetValueOrDefault(Ranked);
         UsesScoreSaberPpCurve = response.Container.UsesScoreSaberPpCurve;
@@ -128,8 +146,15 @@ public sealed class LeaderboardSessionCache
         LeaderboardStatus = response.Container.LeaderboardStatus ?? string.Empty;
         RealmId = response.Container.RealmId;
         RealmName = response.Container.RealmName ?? string.Empty;
-        StarRating = response.Container.ResolveStars();
-        MaxScore = response.Container.MaxScore ?? MaxScore ?? TryInferMaxScore(response);
+        var pageStars = response.Container.ResolveStars();
+        if (pageStars is > 0d && !double.IsInfinity(pageStars.Value))
+        {
+            StarRating = pageStars;
+        }
+
+        if (SourceName == "ScoreSaber" && response.Container.MaxScore is > 0)
+            ReportedMaxScore = response.Container.MaxScore;
+        MaxScore = response.Container.MaxScore is > 0 ? response.Container.MaxScore : MaxScore ?? TryInferMaxScore(response);
         TotalScores = Math.Max(0, response.Metadata.Total);
         if (updateItemsPerPage || ItemsPerPage <= 0)
         {
@@ -174,10 +199,15 @@ public sealed class LeaderboardSessionCache
 
         if (scoresByRank.Values.Any(row => row.Pp.GetValueOrDefault() > 0d))
         {
-            Ranked = true;
-            RankByPp = true;
-            SupportsPp = true;
+            MarkBeatLeaderRanked();
         }
+    }
+
+    internal void MarkBeatLeaderRanked()
+    {
+        Ranked = true;
+        RankByPp = true;
+        SupportsPp = true;
     }
 
     private static int? TryInferMaxScore(LeaderboardScoresResponse response)
@@ -208,11 +238,21 @@ public sealed class LeaderboardSessionCache
         return Math.Max(0, (int)Math.Round(candidates.Average(), MidpointRounding.AwayFromZero));
     }
 
+    public double? DisplayAccuracy(BeatLeaderScoreRow row, int? localMaximum = null)
+    {
+        if (SourceName != "ScoreSaber" || row.Accuracy is > 0 || row.BaseScore is not > 0)
+            return row.Accuracy;
+        var maximum = MaxScore ?? localMaximum;
+        return maximum is > 0 && maximum.Value >= row.BaseScore.Value
+            ? (double)row.BaseScore.Value / maximum.Value : null;
+    }
+
     public void ApplyMaxScore(int? maxScore)
     {
         if (maxScore.HasValue && maxScore.Value > 0)
         {
             MaxScore = maxScore.Value;
+            ReportedMaxScore = maxScore.Value;
         }
     }
 
@@ -227,7 +267,7 @@ public sealed class LeaderboardSessionCache
         double? positiveScoreModifierMultiplier = null,
         double? negativeScoreModifierMultiplier = null)
     {
-        if (stars.HasValue && stars.Value > 0)
+        if (stars is > 0d && !double.IsInfinity(stars.Value))
         {
             StarRating = stars;
         }
@@ -268,6 +308,20 @@ public sealed class LeaderboardSessionCache
         }
 
         return true;
+    }
+
+    public int LastMissingRankBeforeNextRow(int firstMissingRank)
+    {
+        var last = TotalScores;
+        foreach (var rank in scoresByRank.Keys)
+        {
+            if (rank >= firstMissingRank && rank <= last)
+            {
+                last = rank - 1;
+            }
+        }
+
+        return last;
     }
 
     public int GetPageForRank(int rank)

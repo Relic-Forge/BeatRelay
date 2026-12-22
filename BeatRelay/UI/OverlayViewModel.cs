@@ -20,6 +20,8 @@ public sealed class OverlayViewModel
 
     public string SourceName { get; set; } = string.Empty;
 
+    public bool IsPreviewLoading { get; set; }
+
     public bool IsRanked { get; set; }
 
     public bool SupportsPp { get; set; }
